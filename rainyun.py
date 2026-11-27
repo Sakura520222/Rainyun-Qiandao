@@ -301,38 +301,72 @@ def dismiss_modal_confirm(driver, timeout):
         except Exception:
             return False
 
-def wait_captcha_or_modal(driver, timeout):
+def check_in_daily_reward(driver, wait, logger_adapter):
     modules = import_selenium_modules()
-    WebDriverWait = modules['WebDriverWait']
     EC = modules['EC']
     By = modules['By']
-    TimeoutException = modules['TimeoutException']
 
-    def find_visible_tcaptcha_iframe():
+    task_locator = (By.CSS_SELECTOR, "button.daily-check-in-task")
+    completed_badge = ".//span[normalize-space(.)='已完成']"
+    task = wait.until(EC.element_to_be_clickable(task_locator), "找不到「每日签到」入口")
+    if task.find_elements(By.XPATH, completed_badge):
+        logger_adapter.info("今日已签到")
+        return wait_for_reward_points(wait)
+
+    task.click()
+    reward_locator = (By.CSS_SELECTOR,
+                      ".daily-check-in-modal button.daily-check-in__reward:has(.daily-check-in__icon--point)")
+    reward = wait.until(EC.element_to_be_clickable(reward_locator), "签到弹窗中的积分奖励不可领取")
+    previous_points = read_reward_points(driver)
+    logger_adapter.info("选择签到积分奖励")
+    reward.click()
+
+    completed_card = (By.XPATH,
+                      "//button[contains(concat(' ', normalize-space(@class), ' '), ' daily-check-in-task ')]"
+                      "[.//span[normalize-space(.)='已完成']]")
+    completed_dialog = (By.XPATH,
+                        "//*[@role='dialog']//h4[normalize-space(.)='今日已签到']")
+    completed = EC.any_of(EC.visibility_of_element_located(completed_card),
+                          EC.visibility_of_element_located(completed_dialog))
+    captcha = (By.CSS_SELECTOR, "iframe[id^='tcaptcha_iframe']")
+    outcome = wait.until(
+        EC.any_of(completed, EC.visibility_of_any_elements_located(captcha)),
+        "领取积分后未确认签到成功",
+    )
+    if isinstance(outcome, list):
+        logger_adapter.info("处理验证码")
         try:
-            iframes = driver.find_elements(By.CSS_SELECTOR, "iframe[id^='tcaptcha_iframe']")
-        except Exception:
-            return None
-        for fr in iframes:
-            try:
-                if fr.is_displayed() and fr.size.get("width", 0) > 0 and fr.size.get("height", 0) > 0:
-                    return fr
-            except Exception:
-                continue
+            driver.switch_to.frame(outcome[0])
+            process_captcha(driver, wait)
+        finally:
+            driver.switch_to.default_content()
+        wait.until(completed, "验证码结束后未确认签到成功")
+
+    return wait_for_reward_points(wait, previous_points)
+
+
+def read_reward_points(driver):
+    By = import_selenium_modules()['By']
+    points_heading = "//h3[.//a[contains(@href, '/account/reward/withdraw')]]"
+    for heading in driver.find_elements(By.XPATH, points_heading):
+        match = re.match(r"\s*([0-9][0-9,]*)\s*分", heading.text)
+        if match:
+            return int(match[1].replace(",", ""))
+    return None
+
+def wait_for_reward_points(wait, previous_points=None):
+    TimeoutException = import_selenium_modules()['TimeoutException']
+
+    def updated_balance(driver):
+        points = read_reward_points(driver)
+        # 用元组区分零积分和 WebDriverWait 的未就绪状态。
+        return (points,) if points is not None and points != previous_points else False
+
+    try:
+        points, = wait.until(updated_balance)
+        return points
+    except TimeoutException:
         return None
-
-    end_time = time.time() + min(timeout, 8)
-    while time.time() < end_time:
-        if dismiss_modal_confirm(driver, timeout):
-            return "modal"
-        try:
-            iframe = find_visible_tcaptcha_iframe()
-            if iframe:
-                return "captcha"
-        except Exception:
-            pass
-        time.sleep(0.3)
-    return "none"
 
 def save_cookies(driver, account_id):
     if not account_id:
@@ -584,37 +618,10 @@ def run_checkin(account_user=None, account_pwd=None):
         if "/account/reward/earn" not in driver.current_url:
             driver.get("https://app.rainyun.com/account/reward/earn")
 
-        driver.implicitly_wait(5)
-        time.sleep(1)
         dismiss_modal_confirm(driver, timeout)
         dismiss_modal_confirm(driver, timeout)
-        
-        earn = driver.find_element(By.XPATH,
-                                   '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[2]/div/div/div/div[1]/div/div[1]/div/div[1]/div/span[2]/a')
-        btn_text = earn.text.strip()
-        logger_adapter.info(f"签到按钮文字: [{btn_text}]")
-        
-        if btn_text == "领取奖励":
-            logger_adapter.info("点击领取奖励")
-            earn.click()
-            state = wait_captcha_or_modal(driver, timeout)
-            if state == "captcha":
-                logger_adapter.info("处理验证码")
-                try:
-                    captcha_iframe = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, "iframe[id^='tcaptcha_iframe']")))
-                    driver.switch_to.frame(captcha_iframe)
-                    process_captcha(driver, wait)
-                finally:
-                    driver.switch_to.default_content()
-                driver.implicitly_wait(5)
-            else:
-                logger_adapter.info("未触发验证码")
-        else:
-            logger_adapter.info(f"今日已签到（按钮显示: {btn_text}）")
 
-        points_raw = driver.find_element(By.XPATH,
-                                         '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3').get_attribute("textContent")
-        current_points = int(''.join(re.findall(r'\d+', points_raw)))
+        current_points = check_in_daily_reward(driver, wait, logger_adapter)
         # 积分不打印到日志（公开可见），仅通过通知渠道发送
         logger_adapter.info("签到任务执行成功！")
         return {
@@ -808,7 +815,9 @@ def run_all_accounts():
                 for i, result in enumerate(final_results, 1):
                     if result:
                         if result['status']:
-                            notification_content += f"\n{i}. {result['username']}: ✅ 成功 - 积分 {result['points']}"
+                            points = result['points']
+                            balance = f"积分 {points}" if points is not None else "积分暂未读取"
+                            notification_content += f"\n{i}. {result['username']}: ✅ 成功 - {balance}"
                         else:
                             notification_content += f"\n{i}. {result['username']}: ❌ 失败 - {result['msg']}"
                 
@@ -819,7 +828,7 @@ def run_all_accounts():
     logger.info("任务完成，执行最终清理...")
     cleanup_zombie_processes()
     
-    return success_count > 0
+    return bool(accounts) and failed_count == 0
 
 
 if __name__ == "__main__":
@@ -842,4 +851,4 @@ if __name__ == "__main__":
     setup_sigchld_handler()
     cleanup_zombie_processes()
     
-    run_all_accounts()
+    sys.exit(0 if run_all_accounts() else 1)
