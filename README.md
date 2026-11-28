@@ -32,10 +32,6 @@ Rainyun-Qiandao-V2 是一个基于 Selenium 和 ICR（Image Captcha Recognition�
 - ✅ 批量重试机制，等待所有账户完成后统一重试失败账户
 - ✅ 账户处理间隔 5-15 秒随机延时
 
-### 浏览器指纹
-- ✅ 随机浏览器指纹（User-Agent、分辨率、语言、时区）
-- ✅ 每个账户使用独立的随机指纹
-
 ### Cookie 缓存
 - ✅ Cookie 缓存功能，支持免密登录
 - ✅ GitHub Actions 缓存支持，持久化 Cookie

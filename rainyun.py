@@ -111,122 +111,7 @@ def cleanup_zombie_processes():
     except Exception as e:
         logger.debug(f"僵尸进程清理失败: {e}")
 
-def get_random_user_agent(account_id: str) -> str:
-    import datetime
-    base_date = datetime.date(2022, 3, 29)
-    base_version = 100
-    days_diff = (datetime.date.today() - base_date).days
-    current_ver = base_version + (days_diff // 32)
-    
-    user_agents = [
-        f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{current_ver}.0.0.0 Safari/537.36",
-        f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{current_ver-1}.0.0.0 Safari/537.36",
-        f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{current_ver-2}.0.0.0 Safari/537.36",
-    ]
-    
-    account_hash = hashlib.md5(account_id.encode()).hexdigest()
-    seed = int(account_hash[:8], 16)
-    rng = random.Random(seed)
-    return rng.choice(user_agents)
-
-def generate_fingerprint_script(account_id: str):
-    account_hash = hashlib.md5(account_id.encode()).hexdigest()
-    seed = int(account_hash[:8], 16)
-    rng = random.Random(seed)
-    
-    webgl_vendors = [
-        ("Intel Inc.", "Intel Iris Xe Graphics"),
-        ("Intel Inc.", "Intel UHD Graphics 770"),
-        ("NVIDIA Corporation", "NVIDIA GeForce RTX 4070/PCIe/SSE2"),
-        ("NVIDIA Corporation", "NVIDIA GeForce RTX 3060/PCIe/SSE2"),
-        ("AMD", "AMD Radeon RX 7800 XT"),
-    ]
-    vendor, renderer = rng.choice(webgl_vendors)
-    
-    hardware_concurrency = rng.choice([4, 6, 8, 12, 16])
-    device_memory = rng.choice([8, 16, 32])
-    languages = [["zh-CN", "zh"], ["zh-CN", "en-US"]]
-    language = rng.choice(languages)
-    canvas_noise_seed = rng.randint(1, 1000000)
-    audio_noise = rng.uniform(0.00001, 0.0001)
-    plugins_length = rng.randint(0, 5)
-    
-    fingerprint_script = f"""
-    (function() {{
-        'use strict';
-        
-        const getParameterProxyHandler = {{
-            apply: function(target, thisArg, args) {{
-                const param = args[0];
-                if (param === 37445) return '{vendor}';
-                if (param === 37446) return '{renderer}';
-                return Reflect.apply(target, thisArg, args);
-            }}
-        }};
-        
-        try {{
-            const originalGetParameter = WebGLRenderingContext.prototype.getParameter;
-            WebGLRenderingContext.prototype.getParameter = new Proxy(originalGetParameter, getParameterProxyHandler);
-        }} catch(e) {{}}
-        
-        try {{
-            const originalGetParameter2 = WebGL2RenderingContext.prototype.getParameter;
-            WebGL2RenderingContext.prototype.getParameter = new Proxy(originalGetParameter2, getParameterProxyHandler);
-        }} catch(e) {{}}
-        
-        const noiseSeed = {canvas_noise_seed};
-        function seededRandom(seed) {{
-            const x = Math.sin(seed) * 10000;
-            return x - Math.floor(x);
-        }}
-        
-        const originalToDataURL = HTMLCanvasElement.prototype.toDataURL;
-        HTMLCanvasElement.prototype.toDataURL = function(type, quality) {{
-            const canvas = this;
-            const ctx = canvas.getContext('2d');
-            if (ctx) {{
-                const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-                const data = imageData.data;
-                for (let i = 0; i < data.length; i += 4) {{
-                    if (seededRandom(noiseSeed + i) < 0.01) {{
-                        data[i] = data[i] ^ 1;
-                        data[i+1] = data[i+1] ^ 1;
-                    }}
-                }}
-                ctx.putImageData(imageData, 0, 0);
-            }}
-            return originalToDataURL.apply(this, arguments);
-        }};
-        
-        const audioNoise = {audio_noise};
-        if (window.OfflineAudioContext) {{
-            const originalGetChannelData = AudioBuffer.prototype.getChannelData;
-            AudioBuffer.prototype.getChannelData = function(channel) {{
-                const result = originalGetChannelData.call(this, channel);
-                for (let i = 0; i < result.length; i += 100) {{
-                    const noise = Math.sin({canvas_noise_seed} + i) * audioNoise;
-                    result[i] = result[i] + noise;
-                }}
-                return result;
-            }};
-        }}
-        
-        Object.defineProperty(navigator, 'hardwareConcurrency', {{ get: () => {hardware_concurrency} }});
-        Object.defineProperty(navigator, 'deviceMemory', {{ get: () => {device_memory} }});
-        Object.defineProperty(navigator, 'languages', {{ get: () => {language} }});
-        Object.defineProperty(navigator, 'language', {{ get: () => '{language[0]}' }});
-        Object.defineProperty(navigator, 'plugins', {{
-            get: () => {{
-                return {{ length: {plugins_length}, item: () => null, namedItem: () => null, refresh: () => {{}}, [Symbol.iterator]: function* () {{}} }};
-            }}
-        }});
-        Object.defineProperty(navigator, 'webdriver', {{ get: () => undefined }});
-        window.chrome = {{ runtime: {{}}, loadTimes: function() {{}}, csi: function() {{}}, app: {{}} }};
-    }})();
-    """
-    return fingerprint_script
-
-def init_selenium(account_id: str, proxy: str = None):
+def init_selenium(proxy: str = None):
     modules = import_selenium_modules()
     webdriver = modules['webdriver']
     Options = modules['Options']
@@ -243,10 +128,6 @@ def init_selenium(account_id: str, proxy: str = None):
         ops.add_argument(f"--proxy-server=http://{proxy}")
         logger.info(f"浏览器已配置代理: {proxy}")
     
-    user_agent = get_random_user_agent(account_id)
-    ops.add_argument(f"--user-agent={user_agent}")
-    logger.info(f"使用 User-Agent: {user_agent[:50]}...")
-    
     if debug:
         ops.add_experimental_option("detach", True)
     
@@ -254,7 +135,6 @@ def init_selenium(account_id: str, proxy: str = None):
     
     if linux:
         ops.add_argument("--headless")
-        ops.add_argument("--disable-gpu")
         chromedriver_path = "/usr/bin/chromedriver"
         
         if os.path.exists(chromedriver_path):
@@ -668,17 +548,9 @@ def run_checkin(account_user=None, account_pwd=None):
     try:
         logger_adapter.info(f"开始执行签到任务...")
         
-        logger_adapter.info("初始化 Selenium（账号专属配置）")
-        driver = init_selenium(current_user)
-        
-        with open("stealth.min.js", mode="r") as f:
-            js = f.read()
-        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": js})
-        
-        fingerprint_js = generate_fingerprint_script(current_user)
-        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": fingerprint_js})
-        logger_adapter.info("已注入浏览器指纹脚本（账号专属指纹）")
-        
+        logger_adapter.info("启动独立 Chrome 会话")
+        driver = init_selenium()
+
         wait = WebDriverWait(driver, timeout)
         
         load_cookies(driver, current_user)
