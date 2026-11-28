@@ -184,6 +184,10 @@ def dismiss_modal_confirm(driver, timeout):
         except Exception:
             return False
 
+class CheckInAccessDenied(Exception):
+    pass
+
+
 class CheckInNetworkLog:
     def __init__(self, driver, logger_adapter):
         self.driver = driver
@@ -191,6 +195,7 @@ class CheckInNetworkLog:
         self.webdriver_error = import_selenium_modules()['WebDriverException']
         self.requests = {}
         self.cap_started = False
+        self.cap_denial = None
         self.claim_started = False
         self.available = True
         try:
@@ -243,6 +248,9 @@ class CheckInNetworkLog:
                     self.logger.warning("%s请求失败：%s", label, reason)
 
     def log_response(self, request_id, label, status):
+        if label.startswith("CAP ") and status in (401, 403):
+            self.cap_denial = f"雨云拒绝{label}请求（HTTP {status}）"
+
         # Actions 日志公开，只记录状态和约定的字段，避免输出令牌、积分或响应原文。
         try:
             response = self.driver.execute_cdp_cmd("Network.getResponseBody", {"requestId": request_id})
@@ -301,7 +309,10 @@ def check_in_daily_reward(driver, wait, logger_adapter):
     def observe(condition):
         def check(current_driver):
             network.poll()
-            return condition(current_driver)
+            outcome = condition(current_driver)
+            if not outcome and network.cap_denial and not network.claim_started:
+                raise CheckInAccessDenied(network.cap_denial)
+            return outcome
         return check
 
     logger_adapter.info("选择签到积分奖励")
@@ -621,6 +632,12 @@ def run_checkin(account_user=None, account_pwd=None):
             'retries': retry_stats['count']
         }
             
+    except CheckInAccessDenied as e:
+        logger_adapter.error("签到任务执行失败：%s", e)
+        return {
+            'status': False, 'msg': str(e), 'points': 0,
+            'username': masked_user, 'retries': retry_stats['count'], 'retryable': False,
+        }
     except Exception as e:
         logger_adapter.error(f"签到任务执行失败: {e}")
         import traceback
@@ -759,6 +776,8 @@ def run_all_accounts():
                         logger.info(f"✅ 账号 {account_idx} 签到成功")
                     else:
                         logger.error(f"❌ 账号 {account_idx} 签到失败: {result['msg']}")
+                        if not result.get('retryable', True):
+                            continue
                         results[username]['retry_count'] += 1
                         if results[username]['retry_count'] <= max_retries:
                             failed_accounts.append((username, results[username]['password']))
