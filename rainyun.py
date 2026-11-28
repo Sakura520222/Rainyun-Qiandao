@@ -9,6 +9,7 @@ import hashlib
 import re
 import subprocess
 from datetime import datetime, timedelta
+from urllib.parse import urlsplit
 
 selenium_modules = None
 
@@ -23,7 +24,7 @@ def import_selenium_modules():
         from selenium.webdriver.common.by import By
         from selenium.webdriver.support import expected_conditions as EC
         from selenium.webdriver.support.wait import WebDriverWait
-        from selenium.common import TimeoutException
+        from selenium.common import TimeoutException, WebDriverException
         
         selenium_modules = {
             'webdriver': webdriver,
@@ -34,7 +35,8 @@ def import_selenium_modules():
             'By': By,
             'EC': EC,
             'WebDriverWait': WebDriverWait,
-            'TimeoutException': TimeoutException
+            'TimeoutException': TimeoutException,
+            'WebDriverException': WebDriverException,
         }
     return selenium_modules
 
@@ -235,6 +237,7 @@ def init_selenium(account_id: str, proxy: str = None):
     ops.add_argument("--disable-dev-shm-usage")
     ops.add_argument("--disable-extensions")
     ops.add_argument("--disable-plugins")
+    ops.set_capability("goog:loggingPrefs", {"performance": "ALL"})
     
     if proxy:
         ops.add_argument(f"--proxy-server=http://{proxy}")
@@ -301,10 +304,94 @@ def dismiss_modal_confirm(driver, timeout):
         except Exception:
             return False
 
+class CheckInNetworkLog:
+    def __init__(self, driver, logger_adapter):
+        self.driver = driver
+        self.logger = logger_adapter
+        self.webdriver_error = import_selenium_modules()['WebDriverException']
+        self.requests = {}
+        self.cap_started = False
+        self.claim_started = False
+        self.available = True
+        try:
+            driver.execute_cdp_cmd("Network.enable", {})
+            driver.get_log("performance")
+        except self.webdriver_error:
+            self.mark_unavailable()
+
+    def mark_unavailable(self):
+        self.available = False
+        self.logger.warning("无法读取签到网络日志")
+
+    def poll(self):
+        if not self.available:
+            return
+        try:
+            entries = self.driver.get_log("performance")
+        except self.webdriver_error:
+            self.mark_unavailable()
+            return
+
+        for entry in entries:
+            event = json.loads(entry["message"])["message"]
+            method = event["method"]
+            params = event.get("params", {})
+            request_id = params.get("requestId")
+            if method == "Network.requestWillBeSent" and params["request"]["method"] == "POST":
+                url = urlsplit(params["request"]["url"])
+                if url.hostname == "api.v2.rainyun.com" and url.path.rstrip("/") == "/user/reward/tasks":
+                    self.claim_started = True
+                    self.requests[request_id] = ("签到领取", None)
+                    self.logger.info("已发出签到领取请求")
+                elif url.hostname == "cap.rainyun.cn" and url.path.rsplit("/", 1)[-1] in {"challenge", "redeem"}:
+                    self.cap_started = True
+                    stage = "获取挑战" if url.path.endswith("/challenge") else "提交验证"
+                    self.requests[request_id] = (f"CAP {stage}", None)
+                    self.logger.info("已发出 CAP %s 请求", stage)
+            elif request_id in self.requests:
+                label, status = self.requests[request_id]
+                if method == "Network.responseReceived":
+                    self.requests[request_id] = (label, params["response"]["status"])
+                elif method == "Network.loadingFinished":
+                    del self.requests[request_id]
+                    self.log_response(request_id, label, status)
+                elif method == "Network.loadingFailed":
+                    del self.requests[request_id]
+                    reason = params.get("errorText", "")
+                    if not re.fullmatch(r"net::ERR_[A-Z0-9_]+", reason):
+                        reason = "未知网络错误"
+                    self.logger.warning("%s请求失败：%s", label, reason)
+
+    def log_response(self, request_id, label, status):
+        # Actions 日志公开，只记录状态和约定的字段，避免输出令牌、积分或响应原文。
+        try:
+            response = self.driver.execute_cdp_cmd("Network.getResponseBody", {"requestId": request_id})
+            payload = json.loads(response["body"])
+        except (self.webdriver_error, ValueError):
+            payload = None
+
+        fields = []
+        if isinstance(payload, dict):
+            code, success = payload.get("code"), payload.get("success")
+            if type(code) is int:
+                fields.append(f"code={code}")
+            if isinstance(success, bool):
+                fields.append(f"success={str(success).lower()}")
+            if payload.get("error"):
+                fields.append("包含 error 字段")
+
+        self.logger.info("%s响应：HTTP %s，%s", label, status or "未知", "，".join(fields) or "无可记录的状态字段")
+
+    def finish(self, _driver):
+        self.poll()
+        return not self.requests or not self.available
+
+
 def check_in_daily_reward(driver, wait, logger_adapter):
     modules = import_selenium_modules()
     EC = modules['EC']
     By = modules['By']
+    TimeoutException = modules['TimeoutException']
 
     task_locator = (By.CSS_SELECTOR, "button.daily-check-in-task")
     completed_badge = ".//span[normalize-space(.)='已完成']"
@@ -318,8 +405,6 @@ def check_in_daily_reward(driver, wait, logger_adapter):
                       ".daily-check-in-modal button.daily-check-in__reward:has(.daily-check-in__icon--point)")
     reward = wait.until(EC.element_to_be_clickable(reward_locator), "签到弹窗中的积分奖励不可领取")
     previous_points = read_reward_points(driver)
-    logger_adapter.info("选择签到积分奖励")
-    reward.click()
 
     completed_card = (By.XPATH,
                       "//button[contains(concat(' ', normalize-space(@class), ' '), ' daily-check-in-task ')]"
@@ -329,19 +414,51 @@ def check_in_daily_reward(driver, wait, logger_adapter):
     completed = EC.any_of(EC.visibility_of_element_located(completed_card),
                           EC.visibility_of_element_located(completed_dialog))
     captcha = (By.CSS_SELECTOR, "iframe[id^='tcaptcha_iframe']")
-    outcome = wait.until(
-        EC.any_of(completed, EC.visibility_of_any_elements_located(captcha)),
-        "领取积分后未确认签到成功",
-    )
-    if isinstance(outcome, list):
-        logger_adapter.info("处理验证码")
-        try:
-            driver.switch_to.frame(outcome[0])
-            process_captcha(driver, wait)
-        finally:
-            driver.switch_to.default_content()
-        wait.until(completed, "验证码结束后未确认签到成功")
+    reward_outcome = EC.any_of(completed, EC.visibility_of_any_elements_located(captcha))
+    network = CheckInNetworkLog(driver, logger_adapter)
+    WebDriverWait = modules['WebDriverWait']
 
+    def observe(condition):
+        def check(current_driver):
+            network.poll()
+            return condition(current_driver)
+        return check
+
+    logger_adapter.info("选择签到积分奖励")
+    reward.click()
+    try:
+        try:
+            outcome = wait.until(observe(reward_outcome))
+        except TimeoutException:
+            if not network.cap_started or network.claim_started:
+                raise
+            logger_adapter.info("CAP 验证已开始，继续等待网页提交领取请求")
+            cap_wait = WebDriverWait(driver, 60)
+            outcome = cap_wait.until(observe(reward_outcome))
+
+        if isinstance(outcome, list):
+            logger_adapter.info("处理验证码")
+            try:
+                driver.switch_to.frame(outcome[0])
+                process_captcha(driver, wait)
+            finally:
+                driver.switch_to.default_content()
+            wait.until(observe(completed))
+    except TimeoutException:
+        network.poll()
+        if network.available and not network.claim_started:
+            logger_adapter.warning("未观察到签到领取请求")
+        logger_adapter.info("刷新积分页，重新确认今日签到状态")
+        driver.refresh()
+        wait.until(EC.visibility_of_element_located(completed_card), "刷新后仍未确认签到成功")
+        logger_adapter.info("刷新后确认今日已签到")
+        return wait_for_reward_points(wait)
+
+    try:
+        WebDriverWait(driver, 2).until(network.finish)
+    except TimeoutException:
+        for label, status in network.requests.values():
+            logger_adapter.info("%s响应尚未读完，HTTP %s", label, status or "未知")
     return wait_for_reward_points(wait, previous_points)
 
 
