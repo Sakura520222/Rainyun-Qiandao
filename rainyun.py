@@ -111,30 +111,59 @@ def cleanup_zombie_processes():
     except Exception as e:
         logger.debug(f"僵尸进程清理失败: {e}")
 
+def detect_chrome_version():
+    """Best-effort lookup of the installed Chrome version for the UA string."""
+    probes = [
+        ["google-chrome", "--version"],
+        ["google-chrome-stable", "--version"],
+        ["/opt/google/chrome/chrome", "--version"],
+        ["reg", "query", r"HKCU\Software\Google\Chrome\BLBeacon", "/v", "version"],
+    ]
+    for cmd in probes:
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        match = re.search(r"\d+\.\d+\.\d+\.\d+", result.stdout or "")
+        if match:
+            return match[0]
+    return None
+
+def build_chrome_user_agent():
+    # cap.rainyun.cn 的验证服务会拒绝 UA 带 HeadlessChrome 的请求（HTTP 403 Blocked），
+    # 无头运行时必须上报与真实浏览器一致的 UA，版本号尽量取自本机 Chrome。
+    version = detect_chrome_version() or "158.0.0.0"
+    platform = "X11; Linux x86_64" if os.name == "posix" else "Windows NT 10.0; Win64; x64"
+    return ("Mozilla/5.0 (%s) AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/%s Safari/537.36" % (platform, version))
+
 def init_selenium(proxy: str = None):
     modules = import_selenium_modules()
     webdriver = modules['webdriver']
     Options = modules['Options']
     Service = modules['Service']
-    
+
     ops = Options()
     ops.add_argument("--no-sandbox")
     ops.add_argument("--disable-dev-shm-usage")
     ops.add_argument("--disable-extensions")
     ops.add_argument("--disable-plugins")
+    # 隐藏 navigator.webdriver，避免验证组件的自动化检测（不影响 WebDriver 功能）。
+    ops.add_argument("--disable-blink-features=AutomationControlled")
     ops.set_capability("goog:loggingPrefs", {"performance": "ALL"})
-    
+
     if proxy:
         ops.add_argument(f"--proxy-server=http://{proxy}")
         logger.info(f"浏览器已配置代理: {proxy}")
-    
+
     if debug:
         ops.add_experimental_option("detach", True)
-    
+
     ops.add_argument("--window-size=1920,1080")
-    
+
     if linux:
         ops.add_argument("--headless")
+        ops.add_argument(f"--user-agent={build_chrome_user_agent()}")
         chromedriver_path = "/usr/bin/chromedriver"
         
         if os.path.exists(chromedriver_path):
@@ -721,7 +750,7 @@ def parse_accounts():
 def run_all_accounts():
     import concurrent.futures
 
-    max_retries = int(os.getenv("CHECKIN_MAX_RETRIES", "2"))
+    max_retries = int(os.getenv("CHECKIN_MAX_RETRIES") or os.getenv("MAX_RETRIES") or "2")
     max_workers = int(os.getenv("MAX_WORKERS", "3"))
     stagger_delay = int(os.getenv("MAX_DELAY", "15"))
     
