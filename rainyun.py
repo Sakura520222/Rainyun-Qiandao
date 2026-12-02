@@ -304,6 +304,35 @@ class CheckInNetworkLog:
         return not self.requests or not self.available
 
 
+def click_cap_trigger(driver):
+    from selenium.common.exceptions import (
+        DetachedShadowRootException,
+        ElementClickInterceptedException,
+        ElementNotInteractableException,
+        NoSuchElementException,
+        NoSuchShadowRootException,
+        StaleElementReferenceException,
+    )
+
+    By = import_selenium_modules()['By']
+    for widget in driver.find_elements(By.CSS_SELECTOR, "cap-widget"):
+        try:
+            trigger = widget.shadow_root.find_element(By.CSS_SELECTOR, ".captcha-trigger")
+            if (
+                trigger.is_displayed()
+                and trigger.is_enabled()
+                and trigger.get_dom_attribute("disabled") is None
+                and trigger.get_dom_attribute("aria-disabled") != "true"
+            ):
+                trigger.click()
+                return True
+        except (DetachedShadowRootException, ElementNotInteractableException,
+                ElementClickInterceptedException, NoSuchElementException,
+                NoSuchShadowRootException, StaleElementReferenceException):
+            continue
+    return False
+
+
 def check_in_daily_reward(driver, wait, logger_adapter):
     modules = import_selenium_modules()
     EC = modules['EC']
@@ -328,8 +357,13 @@ def check_in_daily_reward(driver, wait, logger_adapter):
                       "[.//span[normalize-space(.)='已完成']]")
     completed_dialog = (By.XPATH,
                         "//*[@role='dialog']//h4[normalize-space(.)='今日已签到']")
+    completed_reward = (By.XPATH,
+                        "//*[contains(concat(' ', normalize-space(@class), ' '), ' daily-check-in-modal ')]"
+                        "//*[contains(concat(' ', normalize-space(@class), ' '), ' daily-check-in__status ')"
+                        " and starts-with(normalize-space(.), '已领取')]")
     completed = EC.any_of(EC.visibility_of_element_located(completed_card),
-                          EC.visibility_of_element_located(completed_dialog))
+                          EC.visibility_of_element_located(completed_dialog),
+                          EC.visibility_of_element_located(completed_reward))
     captcha = (By.CSS_SELECTOR, "iframe[id^='tcaptcha_iframe']")
     reward_outcome = EC.any_of(completed, EC.visibility_of_any_elements_located(captcha))
     network = CheckInNetworkLog(driver, logger_adapter)
@@ -344,17 +378,29 @@ def check_in_daily_reward(driver, wait, logger_adapter):
             return outcome
         return check
 
+    cap_trigger_clicked = False
+    observed_reward_outcome = observe(reward_outcome)
+
+    def observe_reward_with_cap(current_driver):
+        nonlocal cap_trigger_clicked
+        outcome = observed_reward_outcome(current_driver)
+        if not outcome and not cap_trigger_clicked and not network.claim_started:
+            cap_trigger_clicked = click_cap_trigger(current_driver)
+            if cap_trigger_clicked:
+                logger_adapter.info("已点击 CAP 验证按钮")
+        return outcome
+
     logger_adapter.info("选择签到积分奖励")
     reward.click()
     try:
         try:
-            outcome = wait.until(observe(reward_outcome))
+            outcome = wait.until(observe_reward_with_cap)
         except TimeoutException:
-            if not network.cap_started or network.claim_started:
+            if not (cap_trigger_clicked or network.cap_started):
                 raise
-            logger_adapter.info("CAP 验证已开始，继续等待网页提交领取请求")
+            logger_adapter.info("CAP 验证流程已启动，继续等待签到确认")
             cap_wait = WebDriverWait(driver, 60)
-            outcome = cap_wait.until(observe(reward_outcome))
+            outcome = cap_wait.until(observe_reward_with_cap)
 
         if isinstance(outcome, list):
             logger_adapter.info("处理验证码")
