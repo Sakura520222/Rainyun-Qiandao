@@ -147,10 +147,17 @@ def init_selenium(proxy: str = None, *, headless=None):
 
     chromedriver_path = os.getenv("CHROMEDRIVER_PATH")
     if chromedriver_path:
-        chromedriver_path = which(chromedriver_path) or chromedriver_path
+        class ConfiguredService(Service):
+            # Selenium 会在构造 Service 和启动 Chrome 时各读取一次标准环境变量。
+            def env_path(self):
+                return None
+
+        service = ConfiguredService(which(chromedriver_path) or chromedriver_path)
     elif os.path.isfile("/usr/bin/chromedriver"):
-        chromedriver_path = "/usr/bin/chromedriver"
-    return webdriver.Chrome(service=Service(chromedriver_path), options=ops)
+        service = Service(which("chromedriver") or "/usr/bin/chromedriver")
+    else:
+        service = Service()
+    return webdriver.Chrome(service=service, options=ops)
 
 def dismiss_modal_confirm(driver, timeout):
     modules = import_selenium_modules()
@@ -195,6 +202,10 @@ class CheckInAccessDenied(CheckInUnconfirmed):
     retryable = False
 
 
+class CheckInRequestPending(CheckInUnconfirmed):
+    retryable = False
+
+
 class CheckInManualVerification(CheckInUnconfirmed):
     retryable = False
 
@@ -220,6 +231,7 @@ class CheckInRequest:
     response_headers: dict[str, str] = field(default_factory=dict)
     wire_headers: dict[str, str] = field(default_factory=dict)
     diagnostic_logged: bool = False
+    failure: Optional[str] = None
 
 
 class CheckInNetworkLog:
@@ -243,9 +255,8 @@ class CheckInNetworkLog:
         self.logger = logger_adapter
         self.webdriver_error = import_selenium_modules()['WebDriverException']
         self.requests = {}
+        self.cap_requests = {}
         self.frames = set()
-        self.cap_denial = None
-        self.cap_failure = None
         self.claim_started = False
         self.claim_failure = None
         self.available = True
@@ -302,13 +313,13 @@ class CheckInNetworkLog:
         for request_key, request in list(self.requests.items()):
             method, params, timestamp = terminal.get(request_key, (None, {}, None))
             status = request.status or (request.wire_status if method else None)
-            self.record_denial(request.label, status)
             http_failed = status is not None and status >= 400
             if not request.diagnostic_logged and (http_failed or method == "Network.loadingFailed"):
                 event_timestamp = (request.response_timestamp if http_failed else None) or timestamp
                 self.log_failure_evidence(request, status, event_timestamp)
                 request.diagnostic_logged = True
             if method:
+                request.status = status
                 del self.requests[request_key]
                 if method == "Network.loadingFailed":
                     self.record_failure(request, params, status)
@@ -334,20 +345,19 @@ class CheckInNetworkLog:
         elif url.hostname == "cap.rainyun.cn":
             endpoint = url.path.rstrip("/").rsplit("/", 1)[-1]
             if endpoint in {"challenge", "redeem"}:
-                self.cap_failure = None
                 label = "CAP 获取挑战" if endpoint == "challenge" else "CAP 提交验证"
                 if verb == "OPTIONS":
                     label += "预检"
 
         if label:
-            self.requests[request_key] = CheckInRequest(label, url.hostname, redirected=redirected)
+            tracked = CheckInRequest(label, url.hostname, redirected=redirected)
+            self.requests[request_key] = tracked
+            if label.startswith("CAP "):
+                # 旧响应仍写日志，只有同一浏览器目标、同一阶段当前的请求决定签到结果。
+                self.cap_requests[(request_key[0], label)] = tracked
             if params.get("frameId"):
                 self.frames.add(params["frameId"])
             self.logger.info("浏览器开始处理请求 %s", label)
-
-    def record_denial(self, label, status):
-        if label.startswith("CAP ") and status in (401, 403):
-            self.cap_denial = f"雨云拒绝{label}请求（HTTP {status}），请在雨云网页检查验证要求"
 
     @classmethod
     def safe_response_headers(cls, headers):
@@ -403,7 +413,7 @@ class CheckInNetworkLog:
         if request.label == "签到领取":
             self.claim_failure = failure
         else:
-            self.cap_failure = failure
+            request.failure = failure
         self.logger.warning("%s", failure)
 
     def finish(self, _driver):
@@ -411,8 +421,17 @@ class CheckInNetworkLog:
         return not self.requests or not self.available
 
     @property
+    def cap_denial(self):
+        for request in reversed(self.cap_requests.values()):
+            if request.status in (401, 403):
+                return f"雨云拒绝{request.label}请求（HTTP {request.status}），请在雨云网页检查验证要求"
+        return None
+
+    @property
     def failure(self):
-        return self.claim_failure if self.claim_started else self.cap_failure
+        if self.claim_started:
+            return self.claim_failure
+        return next((request.failure for request in reversed(self.cap_requests.values()) if request.failure), None)
 
 
 def requires_human_verification(driver):
@@ -527,11 +546,18 @@ def check_in_daily_reward(driver, wait, logger_adapter, *, manual_timeout=0, con
         outcome = WebDriverWait(driver, confirmation_timeout).until(observe)
     except TimeoutException:
         outcome = observe(driver)
+        if not outcome and network.requests:
+            try:
+                outcome = wait.until(observe)
+            except TimeoutException:
+                outcome = observe(driver)
         if not outcome:
+            if network.requests:
+                raise CheckInRequestPending("浏览器未能确认请求结果，页面尚未确认签到成功") from None
             failure = network.failure
             if failure:
                 raise CheckInUnconfirmed(f"{failure}，页面尚未确认签到成功") from None
-            if network.requests or not network.available:
+            if not network.available:
                 raise CheckInUnconfirmed("浏览器未能确认请求结果，页面尚未确认签到成功") from None
             logger_adapter.info("刷新积分页，重新确认今日签到状态")
             driver.refresh()

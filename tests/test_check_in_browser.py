@@ -65,7 +65,7 @@ task.onclick = () => {
 async function finishClaim() {
   if (!(await post('user/reward/tasks')).ok) return;
   points.firstChild.data = '600分';
-  if (scenario === 'card-claim') badge.textContent = '已完成';
+  if (scenario === 'card-claim' || scenario === 'claim-late') badge.textContent = '已完成';
   if (scenario === 'assisted') document.querySelector('.daily-check-in__status').hidden = false;
 }
 document.querySelector('#reward').onclick = async () => {
@@ -83,6 +83,8 @@ document.querySelector('#reward').onclick = async () => {
     }
     case 'card-claim':
     case 'claim-denied':
+    case 'claim-late':
+    case 'claim-pending':
     case 'points-only': await finishClaim(); break;
     default: setTimeout(() => { document.querySelector('#verification').hidden = false; }, 350);
   }
@@ -145,6 +147,9 @@ class FixtureSite(BaseHTTPRequestHandler):
             ))
         elif path == "/claim-denied/user/reward/tasks":
             self.respond(403, headers=(("X-Correlation-ID", CLAIM_ID),))
+        elif path == "/claim-late/user/reward/tasks" or path == "/claim-pending/user/reward/tasks":
+            time.sleep(1.1 if path.startswith("/claim-late/") else 3.0)
+            self.respond(200)
         elif path.endswith("/redeem"):
             if path == "/aborted/redeem":
                 time.sleep(1.5)
@@ -226,10 +231,10 @@ class CheckInBrowserTest(unittest.TestCase):
         driver.get(f"{self.origin}/{scenario}/page")
         return driver
 
-    def check_in(self, driver, manual_timeout=0):
+    def check_in(self, driver, manual_timeout=0, confirmation_timeout=1.6):
         wait = WebDriverWait(driver, 1.5)
         return rainyun.check_in_daily_reward(driver, wait, self.logger,
-                                             manual_timeout=manual_timeout, confirmation_timeout=1.6)
+                                             manual_timeout=manual_timeout, confirmation_timeout=confirmation_timeout)
 
     def test_ci_forces_headless_and_local_honors_headless_setting(self):
         with patch.dict(os.environ, {"HEADLESS": "false", "GITHUB_ACTIONS": "false"}):
@@ -340,6 +345,20 @@ class CheckInBrowserTest(unittest.TestCase):
     def test_visible_completed_card_confirms_claim(self):
         driver = self.open_page("card-claim")
         self.assertEqual(self.check_in(driver), rainyun.DailyReward(600))
+
+    def test_pending_claim_can_complete_without_reopening_the_page(self):
+        driver = self.open_page("claim-late")
+        self.assertEqual(self.check_in(driver, confirmation_timeout=0.4), rainyun.DailyReward(600))
+        self.assertEqual(self.site.visits["/claim-late/page"], 1)
+        self.assertEqual(self.site.posts["/claim-late/user/reward/tasks"], 1)
+
+    def test_still_pending_claim_is_not_retryable(self):
+        driver = self.open_page("claim-pending")
+        with self.assertRaisesRegex(rainyun.CheckInUnconfirmed, "尚未确认签到成功") as result:
+            self.check_in(driver, confirmation_timeout=0.4)
+        self.assertFalse(result.exception.retryable)
+        self.assertEqual(self.site.visits["/claim-pending/page"], 1)
+        self.assertEqual(self.site.posts["/claim-pending/user/reward/tasks"], 1)
 
     def test_points_and_http_200_alone_do_not_confirm_claim(self):
         driver = self.open_page("points-only")

@@ -75,3 +75,19 @@ class CheckInNetworkLogTest(unittest.TestCase):
         self.assertIn("mitigation=未见明确标记", output)
         self.assertIn("x-request-id=dddddddddddddddd", output)
         self.assertNotIn("cccccccccccccccc", output)
+
+    def test_late_denial_from_superseded_challenge_stays_in_logs_only(self):
+        self.driver.start("https://cap.rainyun.cn/challenge", requestId="old")
+        self.network.poll()
+        self.driver.start("https://cap.rainyun.cn/challenge", requestId="current")
+        self.driver.add("responseReceived", requestId="old", response={"status": 403})
+        self.driver.add("loadingFinished", requestId="old")
+        with self.assertLogs(self.logger, "INFO") as logs:
+            self.network.poll()
+        self.assertIn("HTTP=403", "\n".join(logs.output))
+        self.assertIsNone(self.network.cap_denial)
+
+        self.driver.add("responseReceived", requestId="current", response={"status": 403})
+        with self.assertLogs(self.logger, "WARNING"):
+            self.network.poll()
+        self.assertIn("HTTP 403", self.network.cap_denial)
