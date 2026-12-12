@@ -8,6 +8,7 @@ import json
 import hashlib
 import re
 import subprocess
+from shutil import which
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Optional
@@ -111,7 +112,13 @@ def cleanup_zombie_processes():
     except Exception as e:
         logger.debug(f"僵尸进程清理失败: {e}")
 
-def init_selenium(proxy: str = None):
+def browser_is_headless():
+    if os.getenv("GITHUB_ACTIONS", "").lower() == "true":
+        return True
+    return os.getenv("HEADLESS", os.getenv("LINUX_MODE", "true")).lower() == "true"
+
+
+def init_selenium(proxy: str = None, *, headless=None):
     modules = import_selenium_modules()
     webdriver = modules['webdriver']
     Options = modules['Options']
@@ -128,26 +135,22 @@ def init_selenium(proxy: str = None):
         ops.add_argument(f"--proxy-server=http://{proxy}")
         logger.info(f"浏览器已配置代理: {proxy}")
 
-    if debug:
+    if os.getenv("DEBUG", "false").lower() == "true":
         ops.add_experimental_option("detach", True)
 
     ops.add_argument("--window-size=1920,1080")
 
-    if linux:
+    if headless is None:
+        headless = browser_is_headless()
+    if headless:
         ops.add_argument("--headless")
+
+    chromedriver_path = os.getenv("CHROMEDRIVER_PATH")
+    if chromedriver_path:
+        chromedriver_path = which(chromedriver_path) or chromedriver_path
+    elif os.path.isfile("/usr/bin/chromedriver"):
         chromedriver_path = "/usr/bin/chromedriver"
-        
-        if os.path.exists(chromedriver_path):
-            logger.info(f"使用 Docker 镜像的 ChromeDriver: {chromedriver_path}")
-            service = Service(chromedriver_path)
-        else:
-            logger.info("使用 Selenium Manager 自动管理 ChromeDriver")
-            service = Service()
-        
-        return webdriver.Chrome(service=service, options=ops)
-    else:
-        service = Service()
-        return webdriver.Chrome(service=service, options=ops)
+    return webdriver.Chrome(service=Service(chromedriver_path), options=ops)
 
 def dismiss_modal_confirm(driver, timeout):
     modules = import_selenium_modules()
@@ -196,6 +199,16 @@ class CheckInManualVerification(CheckInUnconfirmed):
     retryable = False
 
 
+class CheckInBindingRequired(CheckInUnconfirmed):
+    retryable = False
+
+
+@dataclass(frozen=True)
+class DailyReward:
+    points: Optional[int]
+    already_signed_in: bool = False
+
+
 @dataclass
 class CheckInRequest:
     label: str
@@ -218,7 +231,6 @@ class CheckInNetworkLog:
         self.webdriver_error = import_selenium_modules()['WebDriverException']
         self.requests = {}
         self.frames = set()
-        self.cap_started = False
         self.cap_denial = None
         self.cap_failure = None
         self.claim_started = False
@@ -292,7 +304,6 @@ class CheckInNetworkLog:
         elif url.hostname == "cap.rainyun.cn":
             endpoint = url.path.rstrip("/").rsplit("/", 1)[-1]
             if endpoint in {"challenge", "redeem"}:
-                self.cap_started = True
                 self.cap_failure = None
                 label = "CAP 获取挑战" if endpoint == "challenge" else "CAP 提交验证"
                 if verb == "OPTIONS":
@@ -336,120 +347,145 @@ class CheckInNetworkLog:
         self.poll()
         return not self.requests or not self.available
 
-
-def click_cap_trigger(driver):
-    from selenium.common.exceptions import (
-        DetachedShadowRootException,
-        ElementClickInterceptedException,
-        ElementNotInteractableException,
-        NoSuchElementException,
-        NoSuchShadowRootException,
-        StaleElementReferenceException,
-    )
-
-    By = import_selenium_modules()['By']
-    for widget in driver.find_elements(By.CSS_SELECTOR, "cap-widget"):
-        try:
-            trigger = widget.shadow_root.find_element(By.CSS_SELECTOR, ".captcha-trigger")
-            if (
-                trigger.is_displayed()
-                and trigger.is_enabled()
-                and trigger.get_dom_attribute("disabled") is None
-                and trigger.get_dom_attribute("aria-disabled") != "true"
-            ):
-                trigger.click()
-                return True
-        except (DetachedShadowRootException, ElementNotInteractableException,
-                ElementClickInterceptedException, NoSuchElementException,
-                NoSuchShadowRootException, StaleElementReferenceException):
-            continue
-    return False
+    @property
+    def failure(self):
+        return self.claim_failure if self.claim_started else self.cap_failure
 
 
-def check_in_daily_reward(driver, wait, logger_adapter):
+def requires_human_verification(driver):
     modules = import_selenium_modules()
-    EC = modules['EC']
-    By = modules['By']
+    By, EC = modules['By'], modules['EC']
+    title = (By.XPATH, "//*[normalize-space(.)='人机验证' and not(*[normalize-space(.)='人机验证'])]")
+    widget = (By.CSS_SELECTOR, "cap-widget, iframe[id^='tcaptcha_iframe']")
+    return EC.any_of(EC.visibility_of_any_elements_located(title),
+                     EC.visibility_of_any_elements_located(widget))(driver)
+
+
+def wait_for_human(driver, condition, manual_timeout, logger_adapter, action):
+    if manual_timeout <= 0:
+        raise CheckInManualVerification(f"{action}需要人工验证，请在雨云网页完成验证")
+    logger_adapter.info("%s需要人工验证，请在当前 Chrome 窗口操作，最多等待 %s 秒", action, manual_timeout)
+    modules = import_selenium_modules()
+    try:
+        return modules['WebDriverWait'](driver, manual_timeout).until(condition)
+    except modules['TimeoutException']:
+        raise CheckInManualVerification(f"{action}等待人工验证超时，页面尚未确认完成") from None
+
+
+def check_in_daily_reward(driver, wait, logger_adapter, *, manual_timeout=0, confirmation_timeout=60):
+    from selenium.common.exceptions import StaleElementReferenceException
+
+    modules = import_selenium_modules()
+    EC, By = modules['EC'], modules['By']
     TimeoutException = modules['TimeoutException']
-
-    task_locator = (By.CSS_SELECTOR, "button.daily-check-in-task")
-    completed_badge = ".//span[normalize-space(.)='已完成']"
-    task = wait.until(EC.element_to_be_clickable(task_locator), "找不到「每日签到」入口")
-    if task.find_elements(By.XPATH, completed_badge):
-        logger_adapter.info("今日已签到")
-        return wait_for_reward_points(wait)
-
-    task.click()
-    reward_locator = (By.CSS_SELECTOR,
-                      ".daily-check-in-modal button.daily-check-in__reward:has(.daily-check-in__icon--point)")
-    reward = wait.until(EC.element_to_be_clickable(reward_locator), "签到弹窗中的积分奖励不可领取")
-    previous_points = read_reward_points(driver)
-
-    completed_card = (By.XPATH,
-                      "//button[contains(concat(' ', normalize-space(@class), ' '), ' daily-check-in-task ')]"
-                      "[.//span[normalize-space(.)='已完成']]")
-    completed_dialog = (By.XPATH,
-                        "//*[@role='dialog']//h4[normalize-space(.)='今日已签到']")
-    completed_reward = (By.XPATH,
-                        "//*[contains(concat(' ', normalize-space(@class), ' '), ' daily-check-in-modal ')]"
-                        "//*[contains(concat(' ', normalize-space(@class), ' '), ' daily-check-in__status ')"
-                        " and starts-with(normalize-space(.), '已领取')]")
-    completed = EC.any_of(EC.visibility_of_element_located(completed_card),
-                          EC.visibility_of_element_located(completed_dialog),
-                          EC.visibility_of_element_located(completed_reward))
-    captcha = (By.CSS_SELECTOR, "iframe[id^='tcaptcha_iframe']")
-    reward_outcome = EC.any_of(completed, EC.visibility_of_any_elements_located(captcha))
-    network = CheckInNetworkLog(driver, logger_adapter)
     WebDriverWait = modules['WebDriverWait']
 
-    cap_trigger_clicked = False
+    task_locator = (By.CSS_SELECTOR, "button.daily-check-in-task")
+    reward_locator = (By.CSS_SELECTOR,
+                      ".daily-check-in-modal button.daily-check-in__reward:has(.daily-check-in__icon--point)")
+    completed_dialog = EC.visibility_of_any_elements_located(
+        (By.XPATH, "//*[@role='dialog']//h4[normalize-space(.)='今日已签到']")
+    )
+    completed_reward = EC.visibility_of_any_elements_located(
+        (By.CSS_SELECTOR, ".daily-check-in-modal .daily-check-in__status")
+    )
 
-    def observe_reward_with_cap(current_driver):
-        nonlocal cap_trigger_clicked
+    def read_task(current_driver):
+        try:
+            for task in current_driver.find_elements(*task_locator):
+                if task.is_displayed():
+                    label = " ".join(task.text.split())
+                    if "需绑定" in label or "未绑定" in label:
+                        raise CheckInBindingRequired("每日签到需绑定账号，请在雨云网页按提示完成绑定")
+                    return task, label
+        except StaleElementReferenceException:
+            pass
+        return None, ""
+
+    def ready_task(current_driver):
+        task, label = read_task(current_driver)
+        if label.endswith(("已完成", "今日已签到")):
+            return "already"
+        if task and task.is_enabled() and task.get_dom_attribute("aria-disabled") != "true":
+            return task
+        return False
+
+    def completed(current_driver):
+        try:
+            if any(status.text.startswith("已领取") for status in (completed_reward(current_driver) or ())):
+                return "confirmed"
+            if completed_dialog(current_driver):
+                return "already"
+            _, label = read_task(current_driver)
+            if label.endswith("今日已签到"):
+                return "already"
+            if label.endswith("已完成"):
+                return "confirmed"
+        except StaleElementReferenceException:
+            pass
+        return False
+
+    def already_signed_in():
+        logger_adapter.info("今日已签到")
+        return DailyReward(wait_for_reward_points(wait), already_signed_in=True)
+
+    task = wait.until(ready_task, "找不到可操作的「每日签到」入口或签到状态")
+    if task == "already":
+        return already_signed_in()
+    task.click()
+
+    clickable_reward = EC.element_to_be_clickable(reward_locator)
+    reward = wait.until(lambda current_driver: completed(current_driver) or clickable_reward(current_driver),
+                        "签到弹窗中的积分奖励不可领取")
+    if isinstance(reward, str):
+        return already_signed_in()
+
+    previous_points = read_reward_points(driver)
+    network = CheckInNetworkLog(driver, logger_adapter)
+
+    def observed_completion(current_driver):
         network.poll()
-        outcome = reward_outcome(current_driver)
-        if not outcome and network.cap_denial and not network.claim_started:
+        result = completed(current_driver)
+        if not result and network.cap_denial:
             raise CheckInAccessDenied(network.cap_denial)
-        if not outcome and not cap_trigger_clicked and not network.claim_started:
-            cap_trigger_clicked = click_cap_trigger(current_driver)
-            if cap_trigger_clicked:
-                logger_adapter.info("已点击 CAP 验证按钮")
-        return outcome
+        return result
+
+    def observe(current_driver):
+        result = observed_completion(current_driver)
+        if result:
+            return result
+        if requires_human_verification(current_driver):
+            return "manual"
+        return False
 
     logger_adapter.info("选择签到积分奖励")
     reward.click()
     try:
-        try:
-            outcome = wait.until(observe_reward_with_cap)
-        except TimeoutException:
-            if not (cap_trigger_clicked or network.cap_started):
-                raise
-            logger_adapter.info("CAP 验证流程已启动，继续等待签到确认")
-            cap_wait = WebDriverWait(driver, 60)
-            outcome = cap_wait.until(observe_reward_with_cap)
-
-        if isinstance(outcome, list):
-            raise CheckInManualVerification("签到需要人工验证码，请在雨云网页完成验证")
+        outcome = WebDriverWait(driver, confirmation_timeout).until(observe)
     except TimeoutException:
-        network.poll()
-        if network.cap_denial and not network.claim_started:
-            raise CheckInAccessDenied(network.cap_denial) from None
-        if network.available and not network.claim_started:
-            logger_adapter.warning("浏览器未报告签到领取请求")
-        for request in network.requests.values():
-            logger_adapter.info("刷新前浏览器尚未报告 %s 请求的结果", request.label)
-        logger_adapter.info("刷新积分页，重新确认今日签到状态")
-        driver.refresh()
-        try:
-            wait.until(EC.visibility_of_element_located(completed_card))
-        except TimeoutException:
-            failure = network.claim_failure if network.claim_started else network.cap_failure
-            message = "刷新后仍未确认签到成功"
+        outcome = observe(driver)
+        if not outcome:
+            failure = network.failure
             if failure:
-                message = f"{failure}，{message}"
-            raise CheckInUnconfirmed(message) from None
-        logger_adapter.info("刷新后确认今日已签到")
-        return wait_for_reward_points(wait)
+                raise CheckInUnconfirmed(f"{failure}，页面尚未确认签到成功") from None
+            if network.requests or not network.available:
+                raise CheckInUnconfirmed("浏览器未能确认请求结果，页面尚未确认签到成功") from None
+            logger_adapter.info("刷新积分页，重新确认今日签到状态")
+            driver.refresh()
+            try:
+                outcome = wait.until(completed)
+            except TimeoutException:
+                raise CheckInUnconfirmed("刷新后仍未确认签到成功") from None
+
+    if outcome == "manual":
+        try:
+            outcome = wait_for_human(driver, observed_completion, manual_timeout, logger_adapter, "签到")
+        except CheckInManualVerification as error:
+            if network.failure:
+                raise CheckInManualVerification(f"{error}，{network.failure}") from None
+            raise
+    if outcome == "already":
+        return already_signed_in()
 
     try:
         WebDriverWait(driver, 2).until(network.finish)
@@ -457,7 +493,7 @@ def check_in_daily_reward(driver, wait, logger_adapter):
         for request in network.requests.values():
             logger_adapter.info("%s响应尚未读完，HTTP %s", request.label, request.status or "未知")
     logger_adapter.info("页面已确认签到完成")
-    return wait_for_reward_points(wait, previous_points)
+    return DailyReward(wait_for_reward_points(wait, previous_points))
 
 
 def read_reward_points(driver):
@@ -553,7 +589,9 @@ def run_checkin(account_user=None, account_pwd=None):
         logger_adapter.info(f"开始执行签到任务...")
         
         logger_adapter.info("启动独立 Chrome 会话")
-        driver = init_selenium()
+        headless = browser_is_headless()
+        manual_timeout = 0 if headless else int(os.getenv("MANUAL_VERIFICATION_TIMEOUT", "180"))
+        driver = init_selenium(headless=headless)
 
         wait = WebDriverWait(driver, timeout)
         
@@ -581,28 +619,24 @@ def run_checkin(account_user=None, account_pwd=None):
                     'retries': retry_stats['count']
                 }
             
+            def account_page(browser):
+                return urlsplit(browser.current_url).path.startswith(("/dashboard", "/account"))
+
+            def login_outcome(browser):
+                if account_page(browser):
+                    return "authenticated"
+                if requires_human_verification(browser):
+                    return "manual"
+                return False
+
             try:
-                wait.until(EC.visibility_of_element_located((By.ID, 'tcaptcha_iframe_dy')))
-                raise CheckInManualVerification("登录需要人工验证码，请在雨云网页完成验证")
+                login_result = wait.until(login_outcome)
             except TimeoutException:
-                logger_adapter.info("未触发验证码")
-            
-            time.sleep(5)
-            driver.switch_to.default_content()
-            dismiss_modal_confirm(driver, timeout)
-            
-            if "/dashboard" in driver.current_url or "/account" in driver.current_url:
-                logger_adapter.info("登录成功！")
-                save_cookies(driver, current_user)
-                driver.get("https://app.rainyun.com/account/reward/earn")
-                time.sleep(2)
-            else:
-                logger_adapter.error(f"登录失败，当前页面: {driver.current_url}")
-                return {
-                    'status': False, 'msg': '登录失败', 'points': 0,
-                    'username': masked_user,
-                    'retries': retry_stats['count']
-                }
+                raise CheckInUnconfirmed("登录后未进入账户页") from None
+            if login_result == "manual":
+                wait_for_human(driver, account_page, manual_timeout, logger_adapter, "登录")
+            logger_adapter.info("登录成功！")
+            save_cookies(driver, current_user)
         else:
             logger_adapter.info("Cookie 有效，免密登录成功！")
         
@@ -612,13 +646,13 @@ def run_checkin(account_user=None, account_pwd=None):
         dismiss_modal_confirm(driver, timeout)
         dismiss_modal_confirm(driver, timeout)
 
-        current_points = check_in_daily_reward(driver, wait, logger_adapter)
+        reward = check_in_daily_reward(driver, wait, logger_adapter, manual_timeout=manual_timeout)
         # 积分不打印到日志（公开可见），仅通过通知渠道发送
         logger_adapter.info("签到任务执行成功！")
         return {
             'status': True,
-            'msg': '签到成功',
-            'points': current_points,
+            'msg': '今日已签到' if reward.already_signed_in else '签到领取已确认',
+            'points': reward.points,
             'username': masked_user,
             'retries': retry_stats['count']
         }
@@ -764,7 +798,7 @@ def run_all_accounts():
                     results[username]['result'] = result
                     
                     if result['status']:
-                        logger.info(f"✅ 账号 {account_idx} 签到成功")
+                        logger.info(f"✅ 账号 {account_idx} {result['msg']}")
                     else:
                         logger.error(f"❌ 账号 {account_idx} 签到失败: {result['msg']}")
                         if not result.get('retryable', True):
@@ -816,7 +850,7 @@ def run_all_accounts():
                         if result['status']:
                             points = result['points']
                             balance = f"积分 {points}" if points is not None else "积分暂未读取"
-                            notification_content += f"\n{i}. {result['username']}: ✅ 成功 - {balance}"
+                            notification_content += f"\n{i}. {result['username']}: ✅ {result['msg']} - {balance}"
                         else:
                             notification_content += f"\n{i}. {result['username']}: ❌ 失败 - {result['msg']}"
                 
@@ -833,8 +867,6 @@ def run_all_accounts():
 if __name__ == "__main__":
     timeout = int(os.getenv("TIMEOUT", "15000")) // 1000
     max_delay = int(os.getenv("MAX_DELAY", "5"))
-    debug = os.getenv("DEBUG", "false").lower() == "true"
-    linux = os.getenv("LINUX_MODE", "true").lower() == "true" or os.path.exists("/.dockerenv")
     
     user = os.getenv("RAINYUN_USER", "username").split("|")[0]
     pwd = os.getenv("RAINYUN_PASS", "password").split("|")[0]

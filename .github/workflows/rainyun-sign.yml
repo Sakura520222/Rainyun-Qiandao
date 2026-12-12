@@ -2,11 +2,40 @@ name: Rainyun 自动签到
 
 on:
   schedule:
-    - cron: '0 2 * * *'  # UTC+8 12点执行
-  workflow_dispatch:  # 允许手动触发
+    - cron: '0 2 * * *'  # 北京时间 10:00
+  workflow_dispatch:
+    inputs:
+      fixture_only:
+        description: 仅运行本地网页回归
+        type: boolean
+        default: false
 
 jobs:
+  check-in-fixture:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.fixture_only }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: 安装 Selenium
+        run: python -m pip install "$(grep '^selenium' requirements.txt)"
+      - name: 验证签到页面和人工接手
+        run: |
+          if ! command -v xvfb-run >/dev/null || ! command -v xauth >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y xvfb xauth
+          fi
+          xvfb-run -a python -m unittest discover -s tests -v
+
   sign-in:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.fixture_only }}
     runs-on: ubuntu-latest
     permissions:
       actions: write  # 允许删除缓存
@@ -161,7 +190,7 @@ jobs:
 
   keepalive:
     name: Keepalive Workflow
-    if: ${{ always() }}
+    if: ${{ always() && needs.sign-in.result != 'skipped' }}
     needs: sign-in
     runs-on: ubuntu-latest
     permissions:

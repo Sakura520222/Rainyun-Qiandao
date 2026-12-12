@@ -84,6 +84,8 @@ pip install -r requirements.txt
 
 ### 本地运行
 
+需要人工验证时，在运行脚本的终端设置 `HEADLESS=false`，例如 PowerShell 中执行 `$env:HEADLESS = "false"`，Bash 中执行 `export HEADLESS=false`。脚本选择积分奖励后，如出现「人机验证」，请在当前 Chrome 窗口点击「点击验证」并按网页提示操作。脚本最多等待 `MANUAL_VERIFICATION_TIMEOUT` 秒（默认 180 秒），以网页显示「已领取」或「已完成」确认本次结果。
+
 #### 方法一：通过环境变量配置
 
 ##### 单账户配置
@@ -178,7 +180,9 @@ MAX_RETRIES=1
 | TG_USER_ID | Telegram用户ID | Telegram |
 | PUSH_KEY | Server酱密钥 | Server酱 |
 
-5. 工作流将每天 UTC 4 点（UTC+8 12点）自动运行，也可以手动触发
+5. 工作流按每日 UTC 02:00（北京时间 10:00）调度，也可以手动触发。
+
+手动运行 `rainyun-sign.yml` 时，选择 `fixture_only` 可只运行本地网页回归。该任务使用临时 Chrome 会话和回环网页，签到、Cookie 缓存、通知和 Keepalive 作业均跳过。已有依赖的环境可直接运行 `python -m unittest discover -s tests -v`，无图形桌面的 Linux 环境可用 `xvfb-run -a` 启动同一命令。
 
 ## 配置说明
 
@@ -188,7 +192,8 @@ MAX_RETRIES=1
 |--------|------|--------|------|
 | RAINYUN_USER | 雨云用户名（支持多行，每行一个用户名） | - | ✅ |
 | RAINYUN_PASS | 雨云密码（支持多行，每行一个密码，需与用户名数量匹配） | - | ✅ |
-| HEADLESS | 是否以无头模式运行（true/false） | false | ❌ |
+| HEADLESS | 设置为 `false` 可在本地打开 Chrome 窗口并人工接手 | true（兼容 `LINUX_MODE`） | ❌ |
+| MANUAL_VERIFICATION_TIMEOUT | 本地可见窗口等待人工验证的秒数 | 180 | ❌ |
 | DEBUG | 是否启用调试模式（true/false） | false | ❌ |
 | MAX_WORKERS | 最大并发线程数 | 2 | ❌ |
 | MAX_RETRIES | 最大重试次数 | 1 | ❌ |
@@ -253,7 +258,7 @@ MAX_RETRIES=1
 
 ### 3. 网页要求人工验证或 CAP 请求失败
 
-遇到人工验证码或 CAP 返回 HTTP 401/403 时，请打开雨云网页检查验证要求并完成签到。其他请求失败可查看签到日志中的 HTTP 状态、浏览器错误码和取消标记。脚本只在网页确认签到完成后报告成功。
+无人值守的签到遇到人工验证码、需绑定或 CAP HTTP 401/403 时，会报告对应状态并结束该账号的尝试。请按雨云网页提示完成验证或绑定后再签到。日志中的 HTTP 状态、浏览器错误码和取消标记用于排查请求失败。脚本分别报告「今日已签到」和「签到领取已确认」。
 
 ### 4. 依赖安装失败
 
