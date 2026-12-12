@@ -7,7 +7,7 @@ import unittest
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
@@ -71,7 +71,10 @@ async function finishClaim() {
 document.querySelector('#reward').onclick = async () => {
   clicks.reward++;
   switch (scenario) {
-    case 'denied': await post('challenge'); break;
+    case 'denied':
+      await post('redeem');
+      await post('challenge?token=fixture-private-query', {body:'fixture-private-request'});
+      break;
     case 'aborted': {
       const controller = new AbortController();
       setTimeout(() => controller.abort(), 200);
@@ -79,6 +82,7 @@ document.querySelector('#reward').onclick = async () => {
       break;
     }
     case 'card-claim':
+    case 'claim-denied':
     case 'points-only': await finishClaim(); break;
     default: setTimeout(() => { document.querySelector('#verification').hidden = false; }, 350);
   }
@@ -96,6 +100,10 @@ form.onsubmit = async (event) => {
 };
 </script>""".encode("utf-8")
 
+CHALLENGE_ID = "d0b6fc1e-d0a0-4d89-9d61-bf12755e97b8"
+CLAIM_ID = "a051e03b-419f-4554-b023-73bd245137c6"
+SUCCESS_ID = "8f60f7e1-539b-44b5-95f0-7bd706df6d1e"
+
 
 class FixtureSite(BaseHTTPRequestHandler):
     def handle(self):
@@ -107,10 +115,15 @@ class FixtureSite(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
-    def respond(self, status, body=b"", content_type="text/plain"):
+    def version_string(self):
+        return "nginx/1.25.4"
+
+    def respond(self, status, body=b"", content_type="text/plain", headers=()):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        for name, value in headers:
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -122,12 +135,20 @@ class FixtureSite(BaseHTTPRequestHandler):
             self.respond(404)
 
     def do_POST(self):
-        self.server.posts[self.path] += 1
-        if self.path.endswith("/challenge"):
-            self.respond(403, b"fixture-private-body")
-        elif self.path.endswith("/redeem"):
-            time.sleep(1.5)
-            self.respond(200)
+        path = urlsplit(self.path).path
+        self.server.posts[path] += 1
+        if path.endswith("/challenge"):
+            self.respond(403, b"fixture-private-body", headers=(
+                ("X-Request-ID", CHALLENGE_ID), ("CF-Ray", "8411d9085ecd5d7c-LHR"),
+                ("CF-Mitigated", "challenge"), ("Set-Cookie", "fixture-private-cookie=1"),
+                ("X-Correlation-ID", "fixture-private-malformed-id"),
+            ))
+        elif path == "/claim-denied/user/reward/tasks":
+            self.respond(403, headers=(("X-Correlation-ID", CLAIM_ID),))
+        elif path.endswith("/redeem"):
+            if path == "/aborted/redeem":
+                time.sleep(1.5)
+            self.respond(200, headers=(("X-Request-ID", SUCCESS_ID),))
         else:
             self.respond(200, b"fixture-private-body")
 
@@ -156,11 +177,15 @@ class FixtureDriver:
             request = event["params"]["request"]
             if not request["url"].startswith(self.origin + "/"):
                 continue
-            path = urlsplit(request["url"]).path.split("/", 2)[-1]
+            url = urlsplit(request["url"])
+            path = url.path.split("/", 2)[-1]
             if path == "user/reward/tasks":
-                request["url"] = f"https://api.v2.rainyun.com/{path}"
+                site = "api.v2.rainyun.com"
             elif path in {"challenge", "redeem"}:
-                request["url"] = f"https://cap.rainyun.cn/{path}"
+                site = "cap.rainyun.cn"
+            else:
+                continue
+            request["url"] = urlunsplit(("https", site, f"/{path}", url.query, ""))
             entry["message"] = json.dumps(envelope)
         return entries
 
@@ -286,15 +311,31 @@ class CheckInBrowserTest(unittest.TestCase):
         self.assertFalse(result.exception.retryable)
         self.assertEqual(self.site.visits["/denied/page"], 1)
         self.assertEqual(self.site.posts["/denied/challenge"], 1)
-        self.assertNotIn("fixture-private-body", "\n".join(logs.output))
+        output = "\n".join(logs.output)
+        self.assertRegex(output, r"UTC=\d{4}-\d{2}-\d{2}T[\d:.]+Z time_source=chromedriver")
+        self.assertIn("site=cap.rainyun.cn stage=CAP 获取挑战 HTTP=403 server=nginx", output)
+        self.assertIn(f"mitigation=cf-mitigated:challenge cf-ray=8411d9085ecd5d7c-LHR x-request-id={CHALLENGE_ID}", output)
+        self.assertNotIn(SUCCESS_ID, output)
+        self.assertNotIn("fixture-private", output)
 
     def test_abort_retains_browser_error_without_reporting_success(self):
         driver = self.open_page("aborted")
-        with self.assertLogs(self.logger, "WARNING"):
+        with self.assertLogs(self.logger, "WARNING") as logs:
             with self.assertRaisesRegex(rainyun.CheckInUnconfirmed, "ERR_ABORTED, canceled=true") as result:
                 self.check_in(driver)
         self.assertIs(type(result.exception), rainyun.CheckInUnconfirmed)
+        self.assertIn("site=cap.rainyun.cn stage=CAP 提交验证 HTTP=未观察到", "\n".join(logs.output))
         self.assertEqual(self.site.visits["/aborted/page"], 1)
+
+    def test_claim_denial_has_its_own_id_and_no_explicit_mitigation(self):
+        driver = self.open_page("claim-denied")
+        with self.assertLogs(self.logger, "WARNING") as logs:
+            with self.assertRaises(rainyun.CheckInUnconfirmed):
+                self.check_in(driver)
+        output = "\n".join(logs.output)
+        self.assertIn("site=api.v2.rainyun.com stage=签到领取 HTTP=403 server=nginx mitigation=未见明确标记", output)
+        self.assertIn(f"x-correlation-id={CLAIM_ID}", output)
+        self.assertNotIn(CHALLENGE_ID, output)
 
     def test_visible_completed_card_confirms_claim(self):
         driver = self.open_page("card-claim")

@@ -9,8 +9,8 @@ import hashlib
 import re
 import subprocess
 from shutil import which
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from urllib.parse import urlsplit
 
@@ -212,12 +212,25 @@ class DailyReward:
 @dataclass
 class CheckInRequest:
     label: str
+    site: str
     status: Optional[int] = None
     wire_status: Optional[int] = None
     redirected: bool = False
+    response_timestamp: Optional[float] = None
+    response_headers: dict[str, str] = field(default_factory=dict)
+    wire_headers: dict[str, str] = field(default_factory=dict)
+    diagnostic_logged: bool = False
 
 
 class CheckInNetworkLog:
+    CORRELATION_ID = re.compile(r"(?:[0-9a-f]{16,32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})", re.ASCII | re.IGNORECASE)
+    SAFE_RESPONSE_HEADERS = {
+        "cf-ray": re.compile(r"[0-9a-f]{16,32}-[a-z]{3}", re.ASCII | re.IGNORECASE),
+        "x-request-id": CORRELATION_ID,
+        "x-correlation-id": CORRELATION_ID,
+        "server": re.compile(r"(?:cloudflare|cloudfront|envoy|nginx|openresty)(?:/[0-9.]{1,16})?", re.ASCII | re.IGNORECASE),
+        "cf-mitigated": re.compile(r"challenge"),
+    }
     FRAME_EVENTS = {
         "Page.frameStartedLoading": "开始加载",
         "Page.frameNavigated": "完成文档导航",
@@ -255,40 +268,57 @@ class CheckInNetworkLog:
             self.mark_unavailable()
             return
 
+        terminal = {}
         for entry in entries:
-            event = json.loads(entry["message"])["message"]
+            envelope = json.loads(entry["message"])
+            event = envelope["message"]
             method = event["method"]
             params = event.get("params", {})
-            request_id = params.get("requestId")
+            request_key = (envelope.get("webview"), params.get("requestId"))
             if method == "Network.requestWillBeSent":
-                self.track_request(request_id, params)
+                terminal.pop(request_key, None)
+                self.track_request(request_key, params)
             elif method in self.FRAME_EVENTS:
                 frame_id = params.get("frameId") or params.get("frame", {}).get("id")
                 if frame_id in self.frames:
                     self.logger.info("签到请求所在框架%s", self.FRAME_EVENTS[method])
                     if method == "Page.frameDetached":
                         self.frames.discard(frame_id)
-            elif request_id in self.requests:
-                request = self.requests[request_id]
+            elif request_key in self.requests:
+                request = self.requests[request_key]
                 if method == "Network.responseReceived":
-                    request.status = int(params["response"]["status"])
-                    self.record_denial(request.label, request.status)
+                    response = params["response"]
+                    request.status = int(response["status"])
+                    request.response_timestamp = entry.get("timestamp")
+                    request.response_headers = self.safe_response_headers(response.get("headers", {}))
                 elif method == "Network.responseReceivedExtraInfo" and not request.redirected:
                     # 重定向复用请求 ID，附加事件可能对应前一跳的响应。
                     request.wire_status = params["statusCode"]
-                elif method == "Network.loadingFinished":
-                    del self.requests[request_id]
-                    status = request.status or request.wire_status
-                    self.record_denial(request.label, status)
-                    self.logger.info("%s响应 HTTP %s", request.label, status or "未知")
-                elif method == "Network.loadingFailed":
-                    del self.requests[request_id]
-                    self.record_failure(request, params)
+                    request.wire_headers = self.safe_response_headers(params.get("headers", {}))
+                elif method in {"Network.loadingFinished", "Network.loadingFailed"}:
+                    terminal[request_key] = (method, params, entry.get("timestamp"))
 
-    def track_request(self, request_id, params):
+        # 处理整批事件后再记录，附加响应信息可能晚于同一批里的响应或终止事件。
+        for request_key, request in list(self.requests.items()):
+            method, params, timestamp = terminal.get(request_key, (None, {}, None))
+            status = request.status or (request.wire_status if method else None)
+            self.record_denial(request.label, status)
+            http_failed = status is not None and status >= 400
+            if not request.diagnostic_logged and (http_failed or method == "Network.loadingFailed"):
+                event_timestamp = (request.response_timestamp if http_failed else None) or timestamp
+                self.log_failure_evidence(request, status, event_timestamp)
+                request.diagnostic_logged = True
+            if method:
+                del self.requests[request_key]
+                if method == "Network.loadingFailed":
+                    self.record_failure(request, params, status)
+                else:
+                    self.logger.info("%s响应 HTTP %s", request.label, status or "未知")
+
+    def track_request(self, request_key, params):
         redirected = "redirectResponse" in params
-        if redirected and request_id in self.requests:
-            previous = self.requests.pop(request_id)
+        if redirected and request_key in self.requests:
+            previous = self.requests.pop(request_key)
             self.logger.info("%s请求发生 HTTP %d 重定向", previous.label, params["redirectResponse"]["status"])
 
         request = params["request"]
@@ -310,7 +340,7 @@ class CheckInNetworkLog:
                     label += "预检"
 
         if label:
-            self.requests[request_id] = CheckInRequest(label, redirected=redirected)
+            self.requests[request_key] = CheckInRequest(label, url.hostname, redirected=redirected)
             if params.get("frameId"):
                 self.frames.add(params["frameId"])
             self.logger.info("浏览器开始处理请求 %s", label)
@@ -319,7 +349,42 @@ class CheckInNetworkLog:
         if label.startswith("CAP ") and status in (401, 403):
             self.cap_denial = f"雨云拒绝{label}请求（HTTP {status}），请在雨云网页检查验证要求"
 
-    def record_failure(self, request, params):
+    @classmethod
+    def safe_response_headers(cls, headers):
+        allowed = {}
+        if not isinstance(headers, dict):
+            return allowed
+        for name, raw_value in headers.items():
+            name = name.lower()
+            pattern = cls.SAFE_RESPONSE_HEADERS.get(name)
+            if pattern is None or not isinstance(raw_value, str) or len(raw_value) > 64:
+                continue
+            value = raw_value.strip(" \t")
+            if pattern.fullmatch(value):
+                allowed[name] = value.partition("/")[0].lower() if name == "server" else value
+        return allowed
+
+    def log_failure_evidence(self, request, status, timestamp):
+        time_source = "chromedriver"
+        try:
+            observed_at = datetime.fromtimestamp(timestamp / 1000, timezone.utc)
+        except (TypeError, ValueError, OverflowError, OSError):
+            observed_at = datetime.now(timezone.utc)
+            time_source = "observer"
+        fields = request.wire_headers.copy() if request.wire_status == status else {}
+        fields.update(request.response_headers)
+        self.logger.warning(
+            "签到请求诊断 UTC=%s time_source=%s site=%s stage=%s HTTP=%s server=%s mitigation=%s "
+            "cf-ray=%s x-request-id=%s x-correlation-id=%s",
+            observed_at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            time_source, request.site, request.label, status or "未观察到",
+            fields.get("server", "未观察到"),
+            "cf-mitigated:challenge" if "cf-mitigated" in fields else "未见明确标记",
+            fields.get("cf-ray", "未观察到"), fields.get("x-request-id", "未观察到"),
+            fields.get("x-correlation-id", "未观察到"),
+        )
+
+    def record_failure(self, request, params, status):
         # 只记录浏览器的错误代码和分类，不读取响应体或输出具体请求参数。
         reason = params.get("errorText", "")
         details = [reason if re.fullmatch(r"net::ERR_[A-Z0-9_]{1,64}", reason) else "未知网络错误"]
@@ -332,10 +397,8 @@ class CheckInNetworkLog:
         cors_error = params.get("corsErrorStatus", {}).get("corsError", "")
         if re.fullmatch(r"[a-zA-Z0-9]{1,64}", cors_error):
             details.append(f"corsError={cors_error}")
-        status = request.status or request.wire_status
         if status:
             details.append(f"HTTP {status}")
-        self.record_denial(request.label, status)
         failure = f"{request.label}请求失败（{', '.join(details)}）"
         if request.label == "签到领取":
             self.claim_failure = failure
