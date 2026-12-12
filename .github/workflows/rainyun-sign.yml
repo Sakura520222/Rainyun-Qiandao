@@ -1,4 +1,4 @@
-name: Rainyun 公开入口连通性诊断
+name: Rainyun CAP 公共根路径 HEAD 诊断
 
 on:
   workflow_dispatch:
@@ -6,60 +6,56 @@ on:
 permissions: {}
 
 jobs:
-  public-egress:
+  cap-public-head:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 2
     steps:
-      - name: 对照三个雨云公开入口
+      - name: 查询 CAP 公共根路径
         shell: bash
         run: |
-          printf 'runner=%s os=%s arch=%s image=%s image_version=%s\n' \
-            "$RUNNER_NAME" "$RUNNER_OS" "$RUNNER_ARCH" "${ImageOS:-unreported}" "${ImageVersion:-unreported}"
-          format='%{response_code}\n%{time_namelookup}\n%{time_appconnect}\n%{ssl_verify_result}\n%header{server}\n%header{cf-mitigated}\n%header{cf-ray}\n%header{x-request-id}\n'
-          urls=(
-            'https://app.rainyun.com/'
-            'https://api.v2.rainyun.com/'
-            'https://api.rainyun.com/openapi.json'
-          )
-          failed=0
-          for url in "${urls[@]}"; do
-            code=0
-            result=$(curl -q --silent --noproxy '*' --proto '=https' --http1.1 --request GET \
-              --connect-timeout 8 --max-time 15 --output /dev/null --write-out "$format" "$url") || code=$?
-            mapfile -t fields < <(printf '%s\n' "$result")
-            http=${fields[0]:-000}
-            dns=unconfirmed
-            tls=unconfirmed
-            if (( code == 6 )); then
-              dns=failed
-            elif [[ "${fields[1]:-0.000000}" != 0.000000 || "$http" != 000 ]]; then
-              dns=resolved
-            fi
-            if [[ "${fields[3]:-0}" != 0 ]] || (( code == 35 || code == 60 || code == 77 )); then
-              tls=failed
-            elif [[ "${fields[2]:-0.000000}" != 0.000000 ]]; then
-              tls=verified
-            fi
-            server=${fields[4]:-}
-            case "${server,,}" in
-              cloudflare|cloudfront|envoy|nginx|openresty) gateway=${server,,} ;;
-              *) gateway=unreported ;;
-            esac
-            request_id=unreported
-            if [[ -n "${fields[6]:-}" || -n "${fields[7]:-}" ]]; then
-              request_id=present_value_omitted
-            fi
-            block=unreported
-            if [[ "${fields[5]:-}" == challenge ]]; then
-              block=gateway_challenge
-            fi
-            printf '%s HTTP=%s DNS=%s TLS=%s curl_exit=%s gateway=%s request_id=%s block=%s\n' \
-              "$url" "$http" "$dns" "$tls" "$code" "$gateway" "$request_id" "$block"
-            if [[ "$http" == 403 || "$http" == 429 || "$http" == 451 || "$block" == gateway_challenge ]]; then
-              exit 1
-            fi
-            if (( code != 0 )); then
-              failed=1
-            fi
-          done
-          exit "$failed"
+          export LC_ALL=C
+          printf 'runner=%s image=%s image_version=%s\n' \
+            "$RUNNER_NAME" "${ImageOS:-unreported}" "${ImageVersion:-unreported}"
+          format='%{response_code}\n%{time_appconnect}\n%{ssl_verify_result}\n%{content_type}\n%header{server}\n%header{cf-mitigated}\n%header{cf-ray}\n%header{x-request-id}\n'
+          code=0
+          result=$(curl -q --head --http1.1 --silent --noproxy '*' --proto '=https' \
+            --connect-timeout 8 --max-time 15 --output /dev/null --write-out "$format" \
+            'https://cap.rainyun.cn/') || code=$?
+          mapfile -t fields < <(printf '%s\n' "$result")
+          http=${fields[0]:-000}
+          tls=unconfirmed
+          if [[ "${fields[2]:-0}" != 0 ]] || (( code == 35 || code == 60 || code == 77 )); then
+            tls=failed
+          elif [[ "${fields[1]:-0.000000}" != 0.000000 ]]; then
+            tls=verified
+          fi
+          content_type=${fields[3]:-}
+          case "${content_type%%;*}" in
+            text/html|text/plain|application/json) content_type=${content_type%%;*} ;;
+            *) content_type=unreported ;;
+          esac
+          server=${fields[4]:-}
+          case "${server,,}" in
+            cloudflare|cloudfront|envoy|nginx|openresty) server=${server,,} ;;
+            *) server=unreported ;;
+          esac
+          mitigation=unreported
+          if [[ "${fields[5]:-}" == challenge ]]; then
+            mitigation=challenge
+          fi
+          ray=unreported
+          if [[ "${fields[6]:-}" =~ ^[0-9a-fA-F]{16,32}(-[A-Z]{3})?$ ]]; then
+            ray=${fields[6]}
+          fi
+          request_id=unreported
+          if [[ "${fields[7]:-}" =~ ^([0-9a-fA-F]{16,32}|[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$ ]]; then
+            request_id=${fields[7]}
+          fi
+          printf 'HEAD https://cap.rainyun.cn/ HTTP=%s TLS=%s content_type=%s curl_exit=%s server=%s cf_mitigated=%s cf_ray=%s x_request_id=%s\n' \
+            "$http" "$tls" "$content_type" "$code" "$server" "$mitigation" "$ray" "$request_id"
+          if (( code != 0 )); then
+            exit "$code"
+          fi
+          if [[ "$http" == 403 || "$mitigation" == challenge ]]; then
+            exit 1
+          fi
