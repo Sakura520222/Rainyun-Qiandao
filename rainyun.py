@@ -8,7 +8,9 @@ import json
 import hashlib
 import re
 import subprocess
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Optional
 from urllib.parse import urlsplit
 
 selenium_modules = None
@@ -17,7 +19,6 @@ def import_selenium_modules():
     global selenium_modules
     if selenium_modules is None:
         from selenium import webdriver
-        from selenium.webdriver import ActionChains
         from selenium.webdriver.chrome.options import Options
         from selenium.webdriver.chrome.service import Service
         from selenium.webdriver.chrome.webdriver import WebDriver
@@ -28,7 +29,6 @@ def import_selenium_modules():
         
         selenium_modules = {
             'webdriver': webdriver,
-            'ActionChains': ActionChains,
             'Options': Options,
             'Service': Service,
             'WebDriver': WebDriver,
@@ -111,32 +111,6 @@ def cleanup_zombie_processes():
     except Exception as e:
         logger.debug(f"僵尸进程清理失败: {e}")
 
-def detect_chrome_version():
-    """Best-effort lookup of the installed Chrome version for the UA string."""
-    probes = [
-        ["google-chrome", "--version"],
-        ["google-chrome-stable", "--version"],
-        ["/opt/google/chrome/chrome", "--version"],
-        ["reg", "query", r"HKCU\Software\Google\Chrome\BLBeacon", "/v", "version"],
-    ]
-    for cmd in probes:
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-        except (OSError, subprocess.SubprocessError):
-            continue
-        match = re.search(r"\d+\.\d+\.\d+\.\d+", result.stdout or "")
-        if match:
-            return match[0]
-    return None
-
-def build_chrome_user_agent():
-    # cap.rainyun.cn 的验证服务会拒绝 UA 带 HeadlessChrome 的请求（HTTP 403 Blocked），
-    # 无头运行时必须上报与真实浏览器一致的 UA，版本号尽量取自本机 Chrome。
-    version = detect_chrome_version() or "158.0.0.0"
-    platform = "X11; Linux x86_64" if os.name == "posix" else "Windows NT 10.0; Win64; x64"
-    return ("Mozilla/5.0 (%s) AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/%s Safari/537.36" % (platform, version))
-
 def init_selenium(proxy: str = None):
     modules = import_selenium_modules()
     webdriver = modules['webdriver']
@@ -148,8 +122,6 @@ def init_selenium(proxy: str = None):
     ops.add_argument("--disable-dev-shm-usage")
     ops.add_argument("--disable-extensions")
     ops.add_argument("--disable-plugins")
-    # 隐藏 navigator.webdriver，避免验证组件的自动化检测（不影响 WebDriver 功能）。
-    ops.add_argument("--disable-blink-features=AutomationControlled")
     ops.set_capability("goog:loggingPrefs", {"performance": "ALL"})
 
     if proxy:
@@ -163,7 +135,6 @@ def init_selenium(proxy: str = None):
 
     if linux:
         ops.add_argument("--headless")
-        ops.add_argument(f"--user-agent={build_chrome_user_agent()}")
         chromedriver_path = "/usr/bin/chromedriver"
         
         if os.path.exists(chromedriver_path):
@@ -213,19 +184,45 @@ def dismiss_modal_confirm(driver, timeout):
         except Exception:
             return False
 
-class CheckInAccessDenied(Exception):
-    pass
+class CheckInUnconfirmed(Exception):
+    retryable = True
+
+
+class CheckInAccessDenied(CheckInUnconfirmed):
+    retryable = False
+
+
+class CheckInManualVerification(CheckInUnconfirmed):
+    retryable = False
+
+
+@dataclass
+class CheckInRequest:
+    label: str
+    status: Optional[int] = None
+    wire_status: Optional[int] = None
+    redirected: bool = False
 
 
 class CheckInNetworkLog:
+    FRAME_EVENTS = {
+        "Page.frameStartedLoading": "开始加载",
+        "Page.frameNavigated": "完成文档导航",
+        "Page.navigatedWithinDocument": "同文档导航",
+        "Page.frameDetached": "已分离",
+    }
+
     def __init__(self, driver, logger_adapter):
         self.driver = driver
         self.logger = logger_adapter
         self.webdriver_error = import_selenium_modules()['WebDriverException']
         self.requests = {}
+        self.frames = set()
         self.cap_started = False
         self.cap_denial = None
+        self.cap_failure = None
         self.claim_started = False
+        self.claim_failure = None
         self.available = True
         try:
             driver.execute_cdp_cmd("Network.enable", {})
@@ -251,53 +248,89 @@ class CheckInNetworkLog:
             method = event["method"]
             params = event.get("params", {})
             request_id = params.get("requestId")
-            if method == "Network.requestWillBeSent" and params["request"]["method"] == "POST":
-                url = urlsplit(params["request"]["url"])
-                if url.hostname == "api.v2.rainyun.com" and url.path.rstrip("/") == "/user/reward/tasks":
-                    self.claim_started = True
-                    self.requests[request_id] = ("签到领取", None)
-                    self.logger.info("已发出签到领取请求")
-                elif url.hostname == "cap.rainyun.cn" and url.path.rsplit("/", 1)[-1] in {"challenge", "redeem"}:
-                    self.cap_started = True
-                    stage = "获取挑战" if url.path.endswith("/challenge") else "提交验证"
-                    self.requests[request_id] = (f"CAP {stage}", None)
-                    self.logger.info("已发出 CAP %s 请求", stage)
+            if method == "Network.requestWillBeSent":
+                self.track_request(request_id, params)
+            elif method in self.FRAME_EVENTS:
+                frame_id = params.get("frameId") or params.get("frame", {}).get("id")
+                if frame_id in self.frames:
+                    self.logger.info("签到请求所在框架%s", self.FRAME_EVENTS[method])
+                    if method == "Page.frameDetached":
+                        self.frames.discard(frame_id)
             elif request_id in self.requests:
-                label, status = self.requests[request_id]
+                request = self.requests[request_id]
                 if method == "Network.responseReceived":
-                    self.requests[request_id] = (label, params["response"]["status"])
+                    request.status = int(params["response"]["status"])
+                    self.record_denial(request.label, request.status)
+                elif method == "Network.responseReceivedExtraInfo" and not request.redirected:
+                    # 重定向复用请求 ID，附加事件可能对应前一跳的响应。
+                    request.wire_status = params["statusCode"]
                 elif method == "Network.loadingFinished":
                     del self.requests[request_id]
-                    self.log_response(request_id, label, status)
+                    status = request.status or request.wire_status
+                    self.record_denial(request.label, status)
+                    self.logger.info("%s响应 HTTP %s", request.label, status or "未知")
                 elif method == "Network.loadingFailed":
                     del self.requests[request_id]
-                    reason = params.get("errorText", "")
-                    if not re.fullmatch(r"net::ERR_[A-Z0-9_]+", reason):
-                        reason = "未知网络错误"
-                    self.logger.warning("%s请求失败：%s", label, reason)
+                    self.record_failure(request, params)
 
-    def log_response(self, request_id, label, status):
+    def track_request(self, request_id, params):
+        redirected = "redirectResponse" in params
+        if redirected and request_id in self.requests:
+            previous = self.requests.pop(request_id)
+            self.logger.info("%s请求发生 HTTP %d 重定向", previous.label, params["redirectResponse"]["status"])
+
+        request = params["request"]
+        verb = request["method"]
+        if verb not in {"POST", "OPTIONS"}:
+            return
+        url = urlsplit(request["url"])
+        label = None
+        if verb == "POST" and url.hostname == "api.v2.rainyun.com" and url.path.rstrip("/") == "/user/reward/tasks":
+            self.claim_started = True
+            self.claim_failure = None
+            label = "签到领取"
+        elif url.hostname == "cap.rainyun.cn":
+            endpoint = url.path.rstrip("/").rsplit("/", 1)[-1]
+            if endpoint in {"challenge", "redeem"}:
+                self.cap_started = True
+                self.cap_failure = None
+                label = "CAP 获取挑战" if endpoint == "challenge" else "CAP 提交验证"
+                if verb == "OPTIONS":
+                    label += "预检"
+
+        if label:
+            self.requests[request_id] = CheckInRequest(label, redirected=redirected)
+            if params.get("frameId"):
+                self.frames.add(params["frameId"])
+            self.logger.info("浏览器开始处理请求 %s", label)
+
+    def record_denial(self, label, status):
         if label.startswith("CAP ") and status in (401, 403):
-            self.cap_denial = f"雨云拒绝{label}请求（HTTP {status}）"
+            self.cap_denial = f"雨云拒绝{label}请求（HTTP {status}），请在雨云网页检查验证要求"
 
-        # Actions 日志公开，只记录状态和约定的字段，避免输出令牌、积分或响应原文。
-        try:
-            response = self.driver.execute_cdp_cmd("Network.getResponseBody", {"requestId": request_id})
-            payload = json.loads(response["body"])
-        except (self.webdriver_error, ValueError):
-            payload = None
-
-        fields = []
-        if isinstance(payload, dict):
-            code, success = payload.get("code"), payload.get("success")
-            if type(code) is int:
-                fields.append(f"code={code}")
-            if isinstance(success, bool):
-                fields.append(f"success={str(success).lower()}")
-            if payload.get("error"):
-                fields.append("包含 error 字段")
-
-        self.logger.info("%s响应：HTTP %s，%s", label, status or "未知", "，".join(fields) or "无可记录的状态字段")
+    def record_failure(self, request, params):
+        # 只记录浏览器的错误代码和分类，不读取响应体或输出具体请求参数。
+        reason = params.get("errorText", "")
+        details = [reason if re.fullmatch(r"net::ERR_[A-Z0-9_]{1,64}", reason) else "未知网络错误"]
+        canceled = params.get("canceled")
+        if isinstance(canceled, bool):
+            details.append(f"canceled={str(canceled).lower()}")
+        blocked = params.get("blockedReason", "")
+        if re.fullmatch(r"[a-zA-Z0-9-]{1,64}", blocked):
+            details.append(f"blockedReason={blocked}")
+        cors_error = params.get("corsErrorStatus", {}).get("corsError", "")
+        if re.fullmatch(r"[a-zA-Z0-9]{1,64}", cors_error):
+            details.append(f"corsError={cors_error}")
+        status = request.status or request.wire_status
+        if status:
+            details.append(f"HTTP {status}")
+        self.record_denial(request.label, status)
+        failure = f"{request.label}请求失败（{', '.join(details)}）"
+        if request.label == "签到领取":
+            self.claim_failure = failure
+        else:
+            self.cap_failure = failure
+        self.logger.warning("%s", failure)
 
     def finish(self, _driver):
         self.poll()
@@ -369,21 +402,14 @@ def check_in_daily_reward(driver, wait, logger_adapter):
     network = CheckInNetworkLog(driver, logger_adapter)
     WebDriverWait = modules['WebDriverWait']
 
-    def observe(condition):
-        def check(current_driver):
-            network.poll()
-            outcome = condition(current_driver)
-            if not outcome and network.cap_denial and not network.claim_started:
-                raise CheckInAccessDenied(network.cap_denial)
-            return outcome
-        return check
-
     cap_trigger_clicked = False
-    observed_reward_outcome = observe(reward_outcome)
 
     def observe_reward_with_cap(current_driver):
         nonlocal cap_trigger_clicked
-        outcome = observed_reward_outcome(current_driver)
+        network.poll()
+        outcome = reward_outcome(current_driver)
+        if not outcome and network.cap_denial and not network.claim_started:
+            raise CheckInAccessDenied(network.cap_denial)
         if not outcome and not cap_trigger_clicked and not network.claim_started:
             cap_trigger_clicked = click_cap_trigger(current_driver)
             if cap_trigger_clicked:
@@ -403,28 +429,34 @@ def check_in_daily_reward(driver, wait, logger_adapter):
             outcome = cap_wait.until(observe_reward_with_cap)
 
         if isinstance(outcome, list):
-            logger_adapter.info("处理验证码")
-            try:
-                driver.switch_to.frame(outcome[0])
-                process_captcha(driver, wait)
-            finally:
-                driver.switch_to.default_content()
-            wait.until(observe(completed))
+            raise CheckInManualVerification("签到需要人工验证码，请在雨云网页完成验证")
     except TimeoutException:
         network.poll()
+        if network.cap_denial and not network.claim_started:
+            raise CheckInAccessDenied(network.cap_denial) from None
         if network.available and not network.claim_started:
-            logger_adapter.warning("未观察到签到领取请求")
+            logger_adapter.warning("浏览器未报告签到领取请求")
+        for request in network.requests.values():
+            logger_adapter.info("刷新前浏览器尚未报告 %s 请求的结果", request.label)
         logger_adapter.info("刷新积分页，重新确认今日签到状态")
         driver.refresh()
-        wait.until(EC.visibility_of_element_located(completed_card), "刷新后仍未确认签到成功")
+        try:
+            wait.until(EC.visibility_of_element_located(completed_card))
+        except TimeoutException:
+            failure = network.claim_failure if network.claim_started else network.cap_failure
+            message = "刷新后仍未确认签到成功"
+            if failure:
+                message = f"{failure}，{message}"
+            raise CheckInUnconfirmed(message) from None
         logger_adapter.info("刷新后确认今日已签到")
         return wait_for_reward_points(wait)
 
     try:
         WebDriverWait(driver, 2).until(network.finish)
     except TimeoutException:
-        for label, status in network.requests.values():
-            logger_adapter.info("%s响应尚未读完，HTTP %s", label, status or "未知")
+        for request in network.requests.values():
+            logger_adapter.info("%s响应尚未读完，HTTP %s", request.label, request.status or "未知")
+    logger_adapter.info("页面已确认签到完成")
     return wait_for_reward_points(wait, previous_points)
 
 
@@ -497,122 +529,8 @@ def load_cookies(driver, account_id):
         logger.warning(f"加载 Cookie 失败: {e}")
         return False
 
-def process_captcha(driver, wait):
-    from selenium.webdriver.common.by import By
-    from selenium.webdriver.support import expected_conditions as EC
-    from selenium.webdriver.support.wait import WebDriverWait
-    from selenium.common.exceptions import TimeoutException
-    import ICR
-    
-    try:
-        wait.until(EC.presence_of_element_located((By.ID, "slideBg")))
-    except TimeoutException:
-        logger.info("未检测到可处理验证码内容，跳过验证码处理")
-        return
-
-    download_captcha_img(driver, wait)
-    
-    positions = ICR.find_part_positions("temp/captcha.jpg", "temp/sprite.jpg", 'template')
-    
-    if positions:
-        logger.info(f"识别到 {len(positions)} 个图案位置")
-        
-        for i, (x, y) in enumerate(positions):
-            logger.info(f"图案 {i + 1} 位于 ({int(x)}, {int(y)})")
-            slideBg = wait.until(EC.visibility_of_element_located((By.XPATH, '//*[@id="slideBg"]')))
-            style = slideBg.get_attribute("style")
-            
-            import re
-            bg_width = float(re.search(r'width:\s*([\d.]+)px', style).group(1))
-            bg_height = float(re.search(r'height:\s*([\d.]+)px', style).group(1))
-            
-            import cv2
-            captcha = cv2.imread("temp/captcha.jpg")
-            raw_w, raw_h = captcha.shape[1], captcha.shape[0]
-            
-            final_x = int(x / raw_w * bg_width - bg_width / 2)
-            final_y = int(y / raw_h * bg_height - bg_height / 2)
-            
-            from selenium.webdriver import ActionChains
-            ActionChains(driver).move_to_element_with_offset(slideBg, final_x, final_y).click().perform()
-        
-        confirm = wait.until(EC.element_to_be_clickable((By.XPATH, '//*[@id="tcStatus"]/div[2]/div[2]/div/div')))
-        logger.info("提交验证码")
-        confirm.click()
-        time.sleep(5)
-        result = wait.until(EC.visibility_of_element_located((By.XPATH, '//*[@id="tcOperation"]')))
-        if result.get_attribute("class") == 'tc-opera pointer show-success':
-            logger.info("验证码通过")
-            return
-        else:
-            logger.error("验证码未通过，正在重试")
-    else:
-        logger.error("验证码识别失败，正在重试")
-    
-    reload = driver.find_element(By.XPATH, '//*[@id="reload"]')
-    time.sleep(5)
-    reload.click()
-    time.sleep(5)
-    process_captcha(driver, wait)
-
-def download_captcha_img(driver, wait):
-    from selenium.webdriver.common.by import By
-    from selenium.webdriver.support import expected_conditions as EC
-    from selenium.webdriver.support.wait import WebDriverWait
-    
-    if os.path.exists("temp"):
-        for filename in os.listdir("temp"):
-            file_path = os.path.join("temp", filename)
-            if os.path.isfile(file_path) or os.path.islink(file_path):
-                os.remove(file_path)
-    
-    try:
-        current_ua = driver.execute_script("return navigator.userAgent;")
-    except Exception:
-        current_ua = None
-    
-    slideBg = wait.until(EC.visibility_of_element_located((By.XPATH, '//*[@id="slideBg"]')))
-    img1_style = slideBg.get_attribute("style")
-    img1_url = get_url_from_style(img1_style)
-    logger.info("开始下载验证码图片(1): " + img1_url)
-    download_image(img1_url, "captcha.jpg", user_agent=current_ua)
-    
-    sprite = wait.until(EC.visibility_of_element_located((By.XPATH, '//*[@id="instruction"]/div/img')))
-    img2_url = sprite.get_attribute("src")
-    logger.info("开始下载验证码图片(2): " + img2_url)
-    download_image(img2_url, "sprite.jpg", user_agent=current_ua)
-
-def download_image(url, filename, user_agent=None):
-    import requests
-    
-    os.makedirs("temp", exist_ok=True)
-    
-    headers = {}
-    if user_agent:
-        headers['User-Agent'] = user_agent
-    
-    try:
-        response = requests.get(url, headers=headers, timeout=10)
-        if response.status_code == 200:
-            path = os.path.join("temp", filename)
-            with open(path, "wb") as f:
-                f.write(response.content)
-            return True
-        else:
-            logger.error(f"下载图片失败！状态码: {response.status_code}")
-            return False
-    except Exception as e:
-        logger.error(f"下载图片异常: {e}")
-        return False
-
-def get_url_from_style(style):
-    import re
-    return re.search(r'url\(["\']?(.*?)["\']?\)', style).group(1)
-
 def run_checkin(account_user=None, account_pwd=None):
     modules = import_selenium_modules()
-    webdriver = modules['webdriver']
-    ActionChains = modules['ActionChains']
     By = modules['By']
     EC = modules['EC']
     WebDriverWait = modules['WebDriverWait']
@@ -664,10 +582,8 @@ def run_checkin(account_user=None, account_pwd=None):
                 }
             
             try:
-                login_captcha = wait.until(EC.visibility_of_element_located((By.ID, 'tcaptcha_iframe_dy')))
-                logger_adapter.warning("触发验证码！")
-                driver.switch_to.frame("tcaptcha_iframe_dy")
-                process_captcha(driver, wait)
+                wait.until(EC.visibility_of_element_located((By.ID, 'tcaptcha_iframe_dy')))
+                raise CheckInManualVerification("登录需要人工验证码，请在雨云网页完成验证")
             except TimeoutException:
                 logger_adapter.info("未触发验证码")
             
@@ -707,11 +623,11 @@ def run_checkin(account_user=None, account_pwd=None):
             'retries': retry_stats['count']
         }
             
-    except CheckInAccessDenied as e:
+    except CheckInUnconfirmed as e:
         logger_adapter.error("签到任务执行失败：%s", e)
         return {
             'status': False, 'msg': str(e), 'points': 0,
-            'username': masked_user, 'retries': retry_stats['count'], 'retryable': False,
+            'username': masked_user, 'retries': retry_stats['count'], 'retryable': e.retryable,
         }
     except Exception as e:
         logger_adapter.error(f"签到任务执行失败: {e}")
@@ -926,7 +842,7 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
     logger = logging.getLogger(__name__)
 
-    ver = "2.6 (ICR + Cookie)"
+    ver = "2.6"
     logger.info("------------------------------------------------------------------")
     logger.info(f"雨云自动签到工作流 v{ver}")
     logger.info("------------------------------------------------------------------")

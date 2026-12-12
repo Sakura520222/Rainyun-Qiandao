@@ -12,7 +12,7 @@
 
 ## 项目概述
 
-Rainyun-Qiandao-V2 是一个基于 Selenium 和 ICR（Image Captcha Recognition）的雨云自动签到工具，通过模拟浏览器操作和高级验证码识别，实现雨云账户的自动每日签到以赚取积分。
+Rainyun-Qiandao-V2 使用 Selenium 在雨云网页上执行每日签到。站点要求人工验证时，请在雨云网页完成验证。
 
 ## 功能特性
 
@@ -20,8 +20,7 @@ Rainyun-Qiandao-V2 是一个基于 Selenium 和 ICR（Image Captcha Recognition�
 
 ### 核心功能
 - ✅ 自动完成雨云账户登录
-- ✅ 使用 ICR 模块进行验证码自动识别（旋转分析+模板匹配）
-- ✅ 支持自定义随机延时（5-20秒），避免被系统识别为自动化脚本
+- ✅ 支持设置多账号任务的启动间隔
 - ✅ 支持在本地环境和 GitHub Actions 中运行
 - ✅ 集成 webdriver-manager 自动匹配 ChromeDriver
 - ✅ 详细的日志记录，便于排查问题
@@ -44,13 +43,10 @@ Rainyun-Qiandao-V2 是一个基于 Selenium 和 ICR（Image Captcha Recognition�
 
 ![Python](https://img.shields.io/badge/Python-3.9+-3776AB?style=flat-square&logo=python&logoColor=white)
 ![Selenium](https://img.shields.io/badge/Selenium-4.27+-43B02A?style=flat-square&logo=selenium&logoColor=white)
-![OpenCV](https://img.shields.io/badge/OpenCV-4.9+-5C3EE8?style=flat-square&logo=opencv&logoColor=white)
 ![Chrome](https://img.shields.io/badge/Chrome-Latest-4285F4?style=flat-square&logo=google-chrome&logoColor=white)
 
 - Python 3.9+
 - Selenium WebDriver 4.27+
-- ICR 验证码识别模块（旋转分析+模板匹配）
-- OpenCV 图像处理
 - Google Chrome 浏览器
 
 ## 安装步骤
@@ -203,7 +199,6 @@ MAX_RETRIES=1
 
 - 随机延时设置为 5-20 秒，可在代码中调整
 - 超时时间设置为 15 秒，可在代码中修改
-- 验证码识别使用 ICR 模块，支持旋转分析和模板匹配
 
 ## Cookie 缓存功能
 
@@ -256,9 +251,9 @@ MAX_RETRIES=1
 - 更换连接性更好的网络环境
 - 确认 Chrome 浏览器版本与系统兼容
 
-### 3. 验证码识别失败
+### 3. 网页要求人工验证或 CAP 请求失败
 
-ICR 模块使用旋转分析和模板匹配算法，识别率较高。脚本会自动重试，多次尝试后通常能成功通过验证。
+遇到人工验证码或 CAP 返回 HTTP 401/403 时，请打开雨云网页检查验证要求并完成签到。其他请求失败可查看签到日志中的 HTTP 状态、浏览器错误码和取消标记。脚本只在网页确认签到完成后报告成功。
 
 ### 4. 依赖安装失败
 
