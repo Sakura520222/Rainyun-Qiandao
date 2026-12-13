@@ -14,56 +14,15 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 from urllib.parse import urlsplit
 
-selenium_modules = None
-
-def import_selenium_modules():
-    global selenium_modules
-    if selenium_modules is None:
-        from selenium import webdriver
-        from selenium.webdriver.chrome.options import Options
-        from selenium.webdriver.chrome.service import Service
-        from selenium.webdriver.chrome.webdriver import WebDriver
-        from selenium.webdriver.common.by import By
-        from selenium.webdriver.support import expected_conditions as EC
-        from selenium.webdriver.support.wait import WebDriverWait
-        from selenium.common import TimeoutException, WebDriverException
-        
-        selenium_modules = {
-            'webdriver': webdriver,
-            'Options': Options,
-            'Service': Service,
-            'WebDriver': WebDriver,
-            'By': By,
-            'EC': EC,
-            'WebDriverWait': WebDriverWait,
-            'TimeoutException': TimeoutException,
-            'WebDriverException': WebDriverException,
-        }
-    return selenium_modules
-
-def unload_selenium_modules():
-    global selenium_modules
-    if selenium_modules is not None:
-        modules_to_remove = [
-            'selenium',
-            'selenium.webdriver',
-            'selenium.webdriver.chrome',
-            'selenium.webdriver.chrome.options',
-            'selenium.webdriver.chrome.service',
-            'selenium.webdriver.chrome.webdriver',
-            'selenium.webdriver.common',
-            'selenium.webdriver.common.by',
-            'selenium.webdriver.support',
-            'selenium.webdriver.support.expected_conditions',
-            'selenium.webdriver.support.wait',
-            'selenium.common'
-        ]
-        
-        for module in modules_to_remove:
-            if module in sys.modules:
-                del sys.modules[module]
-        
-        selenium_modules = None
+from cdp_driver import (
+    BrowserError as WebDriverException,
+    BrowserTimeoutError as TimeoutException,
+    BrowserWait as WebDriverWait,
+    By,
+    EC,
+    NativeChromeDriver,
+    StaleElementError as StaleElementReferenceException,
+)
 
 def setup_sigchld_handler():
     import signal
@@ -87,7 +46,7 @@ def cleanup_zombie_processes():
     try:
         if os.name == 'posix':
             try:
-                result = subprocess.run(['pgrep', '-f', 'chrome|chromedriver'], 
+                result = subprocess.run(['pgrep', '-f', 'chrome'], 
                                       capture_output=True, text=True, timeout=5)
                 if result.stdout:
                     pids = result.stdout.strip().split('\n')
@@ -136,81 +95,18 @@ def resolve_headless_mode(logger_adapter):
     return headless
 
 
-def init_selenium(proxy: str = None, *, headless=None):
-    modules = import_selenium_modules()
-    webdriver = modules['webdriver']
-    Options = modules['Options']
-    Service = modules['Service']
-
-    ops = Options()
-    ops.add_argument("--no-sandbox")
-    ops.add_argument("--disable-dev-shm-usage")
-    ops.add_argument("--disable-extensions")
-    ops.add_argument("--disable-plugins")
-    # 告知 Chrome 不暴露自动化特征（navigator.webdriver 等）：Cap 的 instrumentation
-    # 会按 automated_browser 直接中止提交（instr_blocked）。干净模式下不靠 JS 篡改
-    # webdriver，用这个启动参数即可；2026-12-13 实站运行 49072732210 验证了缺失后果。
-    ops.add_argument("--disable-blink-features=AutomationControlled")
-    ops.add_argument("--no-first-run")
-    ops.add_argument("--no-default-browser-check")
-    # 中文环境与真实浏览器一致，避免语言指纹与 Cap 采集的环境特征冲突
-    ops.add_argument("--lang=zh-CN")
-    ops.add_argument("--accept-lang=zh-CN,zh")
-    # 禁用后台节流（常开）：Cap 的 instrumentation 脚本运行在隐藏 iframe 里，
-    # Chrome 对隐藏页面/iframe 的定时器节流会让脚本无法在 20 秒内应答（instr_timeout），
-    # 表现为「能点到验证按钮但 PoW 永不完成」，与是否无头无关。
-    ops.add_argument("--disable-background-timer-throttling")
-    ops.add_argument("--disable-backgrounding-occluded-windows")
-    ops.add_argument("--disable-renderer-backgrounding")
-    ops.add_argument("--disable-features=CalculateNativeWinOcclusion")
-    # browser 日志采集 Cap 失败的 console 错误，performance 用于网络请求诊断
-    ops.set_capability("goog:loggingPrefs", {"performance": "ALL", "browser": "ALL"})
-    # chromedriver 默认追加 --enable-automation，会重新打开 AutomationControlled，
-    # 使上面的启动参数失效、navigator.webdriver 仍为 true（实站按 automated_browser
-    # 中止提交）。排除该开关并停用自动化扩展，启动参数才真正生效。
-    ops.add_experimental_option("excludeSwitches", ["enable-automation"])
-    ops.add_experimental_option("useAutomationExtension", False)
-
-    if proxy:
-        ops.add_argument(f"--proxy-server=http://{proxy}")
-        logger.info(f"浏览器已配置代理: {proxy}")
-
-    if os.getenv("DEBUG", "false").lower() == "true":
-        ops.add_experimental_option("detach", True)
-
-    # 窗口必须严格小于 Xvfb 屏幕（工作流为 1280x1024x24）：Cap 会校验
-    # window_exceeds_screen，窗口超出虚拟屏幕时 redeem 会被服务端拒绝（403）。
-    # 宽度刻意留 20px 余量，不依赖「相等不算超出」的隐含假设。
-    # 不注入伪造 --user-agent：UA 与 navigator.userAgentData 矛盾会被 Cap
-    # 判定环境篡改（natives_tampered），PoW 无法完成，原生 UA 与真实内核一致才可通过。
-    ops.add_argument("--window-size=1260,900")
-
+def init_browser(proxy: str = None, *, headless=None):
     if headless is None:
         headless = browser_is_headless()
-    if headless:
-        ops.add_argument("--headless")
+    if proxy:
+        logger.info(f"浏览器已配置代理: {proxy}")
+    return NativeChromeDriver(proxy=proxy, headless=headless)
 
-    chromedriver_path = os.getenv("CHROMEDRIVER_PATH")
-    if chromedriver_path:
-        class ConfiguredService(Service):
-            # Selenium 会在构造 Service 和启动 Chrome 时各读取一次标准环境变量。
-            def env_path(self):
-                return None
 
-        service = ConfiguredService(which(chromedriver_path) or chromedriver_path)
-    elif os.path.isfile("/usr/bin/chromedriver"):
-        service = Service(which("chromedriver") or "/usr/bin/chromedriver")
-    else:
-        service = Service()
-    return webdriver.Chrome(service=service, options=ops)
+# 兼容旧调用名称
+init_selenium = init_browser
 
 def dismiss_modal_confirm(driver, timeout):
-    modules = import_selenium_modules()
-    WebDriverWait = modules['WebDriverWait']
-    EC = modules['EC']
-    By = modules['By']
-    TimeoutException = modules['TimeoutException']
-
     wait = WebDriverWait(driver, min(timeout, 5))
     try:
         confirm = wait.until(
@@ -298,11 +194,12 @@ class CheckInNetworkLog:
     def __init__(self, driver, logger_adapter):
         self.driver = driver
         self.logger = logger_adapter
-        self.webdriver_error = import_selenium_modules()['WebDriverException']
+        self.webdriver_error = WebDriverException
         self.requests = {}
         self.cap_requests = {}
         self.frames = set()
         self.claim_started = False
+        self.claim_status = None
         self.claim_failure = None
         self.available = True
         try:
@@ -369,6 +266,8 @@ class CheckInNetworkLog:
                 if method == "Network.loadingFailed":
                     self.record_failure(request, params, status)
                 else:
+                    if request.label == "签到领取":
+                        self.claim_status = status
                     self.logger.info("%s响应 HTTP %s", request.label, status or "未知")
 
     def track_request(self, request_key, params):
@@ -420,7 +319,7 @@ class CheckInNetworkLog:
         return allowed
 
     def log_failure_evidence(self, request, status, timestamp):
-        time_source = "chromedriver"
+        time_source = "cdp"
         try:
             observed_at = datetime.fromtimestamp(timestamp / 1000, timezone.utc)
         except (TypeError, ValueError, OverflowError, OSError):
@@ -484,12 +383,44 @@ CAP_EVENT_INSTALL_JS = """
     if (!window.__capDiagInstalled) {
       window.__capDiagInstalled = true;
       document.addEventListener('solve', function(e){
-        try { window.__capEvents.push({t:'solve', d:String(JSON.stringify(e.detail||{})).slice(0,160)}); } catch(_) {}
+        try {
+          var d = e.detail || {};
+          if (d && typeof d.token === 'string' && d.token) window.__capSolveToken = d.token;
+          window.__capEvents.push({t:'solve', d:String(JSON.stringify(d)).slice(0,160)});
+        } catch(_) {}
       }, true);
       document.addEventListener('error', function(e){
         try { var d = e.detail||{}; if (d && d.isCap) { window.__capEvents.push({t:'error', c:String(d.code||''), m:String(d.message||'').slice(0,120)}); } } catch(_) {}
       }, true);
     }
+"""
+
+CAP_REWARD_CLAIM_URL = "https://api.v2.rainyun.com/user/reward/tasks"
+
+CAP_FALLBACK_SUBMIT_START_JS = """
+    const targetUrl = arguments[0];
+    const token = window.__capSolveToken || '';
+    if (!token) return 'no-token';
+    window.__capFallbackResult = {done: false};
+    const m = document.cookie.match(/X-CSRF-Token=([^;]+)/);
+    const csrf = m ? decodeURIComponent(m[1]) : '';
+    fetch(targetUrl, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'accept': 'application/json, text/plain, */*',
+        'content-type': 'application/json',
+        'X-CSRF-Token': csrf,
+        'RYS': String(Math.floor(Date.now() / 1000))
+      },
+      body: JSON.stringify({task_name: '每日签到', reward: 'point', cap_token: token})
+    }).then(async (resp) => {
+      try { await resp.arrayBuffer(); } catch (_) {}
+      window.__capFallbackResult = {done: true, ok: resp.ok, status: resp.status, csrf: !!csrf};
+    }).catch((err) => {
+      window.__capFallbackResult = {done: true, ok: false, reason: String(err).slice(0, 80)};
+    });
+    return 'started';
 """
 
 CAP_WORKER_COUNT_JS = (
@@ -555,6 +486,9 @@ def log_environment_profile(driver, logger_adapter):
     try:
         profile = driver.execute_script("""
             const i = navigator;
+            const cdcCount = Object.getOwnPropertyNames(window).filter(
+                k => /^(cdc_|\\$cdc_|puppeteer_)/.test(k) || /_(Array|Promise|Symbol)$/.test(k)
+            ).length;
             return JSON.stringify({
                 webdriver: i.webdriver, hasFocus: document.hasFocus(),
                 visibility: document.visibilityState,
@@ -563,7 +497,9 @@ def log_environment_profile(driver, logger_adapter):
                 screen: [screen.width, screen.height, devicePixelRatio],
                 viewport: [innerWidth, innerHeight],
                 tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
-                chromeRuntime: !!(window.chrome && window.chrome.runtime)
+                hasChrome: typeof window.chrome !== 'undefined',
+                chromeRuntime: !!(window.chrome && window.chrome.runtime),
+                cdcCount: cdcCount
             });
         """)
         logger_adapter.warning("环境特征: %s", profile)
@@ -586,22 +522,16 @@ def _cap_human_move(driver, times=3):
 
     Cap 会采集行为特征：零鼠标位移的点击容易被判定为脚本触发，表现为组件
     能点到、随后消失，但 PoW 结果不被服务端接受、弹窗状态不变。
-    这里只在页面空白区域做小幅移动，不点击任何元素。
+    这里只在页面中下部空白区域通过 CDP Input.dispatchMouseEvent 移动指针。
     """
-    from selenium.webdriver.common.action_chains import ActionChains
     try:
-        body = driver.find_element("tag name", "body")
-        # 落点按窗口尺寸动态取页面中下部：避开顶部导航栏（hover 到导航项可能弹出
-        # 下拉菜单遮挡签到弹窗与 Cap 组件）。用相对比例而非固定坐标，
-        # 避免换窗口尺寸后坐标落到视口之外。
         try:
             size = driver.get_window_size()
             width, height = int(size.get("width", 1260)), int(size.get("height", 900))
         except Exception:
             width, height = 1260, 900
-        # move_to_element_with_offset 的偏移若超出 body 的可视尺寸，鼠标会落到
-        # 元素外、轨迹等于没动。取 body 与窗口的较小值作为可用范围。
         try:
+            body = driver.find_element(By.TAG_NAME, "body")
             rect = body.rect or {}
             body_w = int(rect.get("width") or 0)
             body_h = int(rect.get("height") or 0)
@@ -612,7 +542,7 @@ def _cap_human_move(driver, times=3):
         for _ in range(times):
             x = random.randint(int(span_w * 0.25), max(int(span_w * 0.25) + 1, int(span_w * 0.70)))
             y = random.randint(int(span_h * 0.45), max(int(span_h * 0.45) + 1, int(span_h * 0.75)))
-            ActionChains(driver).move_to_element_with_offset(body, x, y).perform()
+            driver.move_pointer(x, y)
             time.sleep(random.uniform(0.08, 0.22))
     except Exception:
         pass
@@ -623,12 +553,8 @@ def click_cap_trigger_with_pointer(driver, wait_seconds, logger_adapter):
 
     cap-widget 是自定义元素 + open shadow DOM，触发按钮位于 shadowRoot 的
     .captcha-trigger，点击后才开始 PoW 计算；widget 就绪前带 disabled 属性。
-    不能用 JS click：零鼠标位移的合成点击会被 Cap 判定为脚本行为，
-    PoW 结果不被服务端接受。ActionChains 走浏览器输入管线，与真人点击等价；
-    W3C 元素原点的偏移相对元素可视中心点，先换算触发按钮中心相对 widget 中心。
+    通过原生 CDP Input.dispatchMouseEvent 产生 isTrusted=true 的真实指针轨迹与点击。
     """
-    from selenium.webdriver.common.action_chains import ActionChains
-    By = import_selenium_modules()['By']
     deadline = time.time() + wait_seconds
     last_state = "init"
     while time.time() < deadline:
@@ -647,10 +573,7 @@ def click_cap_trigger_with_pointer(driver, wait_seconds, logger_adapter):
                 continue
             try:
                 target = json.loads(state)
-                offset_x = int(round(target["x"] - target["hostX"]))
-                offset_y = int(round(target["y"] - target["hostY"]))
-                ActionChains(driver).move_to_element_with_offset(
-                    widget, offset_x, offset_y).click().perform()
+                driver.click_at(float(target["x"]), float(target["y"]))
             except Exception:
                 continue
             logger_adapter.info("已用真实输入事件点击 Cap 触发按钮，等待 PoW 计算")
@@ -658,6 +581,49 @@ def click_cap_trigger_with_pointer(driver, wait_seconds, logger_adapter):
         time.sleep(0.4)
     logger_adapter.warning("未点击到 Cap 触发按钮（最后状态: %s）", last_state)
     return False
+
+
+def try_cap_token_fallback_submit(driver, completed, logger_adapter, *, submit_timeout=10):
+    """Cap solve 已产出 token 但前端未成功提交时，直接调用签到接口兜底。"""
+    try:
+        started = driver.execute_script(CAP_FALLBACK_SUBMIT_START_JS, CAP_REWARD_CLAIM_URL)
+    except Exception:
+        return None
+    if started != "started":
+        return None
+
+    deadline = time.time() + submit_timeout
+    result = None
+    while time.time() < deadline:
+        try:
+            res = driver.execute_script("return window.__capFallbackResult || null;")
+        except Exception:
+            break
+        if isinstance(res, dict) and res.get("done"):
+            result = res
+            break
+        time.sleep(0.25)
+
+    if not result:
+        logger_adapter.warning("Cap token 兜底提交签到接口超时")
+        return None
+    logger_adapter.info(
+        "Cap token 兜底提交结果: ok=%s status=%s csrf=%s",
+        result.get("ok"), result.get("status"), result.get("csrf"),
+    )
+    if not result.get("ok"):
+        return None
+
+    time.sleep(1.0)
+    outcome = completed(driver)
+    if outcome:
+        return outcome
+    try:
+        driver.refresh()
+        time.sleep(1.5)
+        return completed(driver)
+    except Exception:
+        return None
 
 
 def attempt_cap_verification(driver, completed, logger_adapter, *,
@@ -709,8 +675,6 @@ def attempt_cap_verification(driver, completed, logger_adapter, *,
 
 
 def requires_human_verification(driver):
-    modules = import_selenium_modules()
-    By, EC = modules['By'], modules['EC']
     title = (By.XPATH, "//*[normalize-space(.)='人机验证' and not(*[normalize-space(.)='人机验证'])]")
     widget = (By.CSS_SELECTOR, "cap-widget, iframe[id^='tcaptcha_iframe']")
     return EC.any_of(EC.visibility_of_any_elements_located(title),
@@ -721,10 +685,9 @@ def wait_for_human(driver, condition, manual_timeout, logger_adapter, action):
     if manual_timeout <= 0:
         raise CheckInManualVerification(f"{action}需要人工验证，请在雨云网页完成验证")
     logger_adapter.info("%s需要人工验证，请在当前 Chrome 窗口操作，最多等待 %s 秒", action, manual_timeout)
-    modules = import_selenium_modules()
     try:
-        return modules['WebDriverWait'](driver, manual_timeout).until(condition)
-    except modules['TimeoutException']:
+        return WebDriverWait(driver, manual_timeout).until(condition)
+    except TimeoutException:
         raise CheckInManualVerification(f"{action}等待人工验证超时，页面尚未确认完成") from None
 
 
@@ -735,7 +698,6 @@ def log_reward_modal_diagnostics(driver, logger_adapter):
     不输出这些内容就无法区分「弹窗没打开」「选项不匹配」和「需前置条件」。
     仅输出签到弹窗内的提示文案，不含请求参数。
     """
-    By = import_selenium_modules()['By']
     title_text = None
     try:
         modals = driver.find_elements(By.CSS_SELECTOR, ".daily-check-in-modal")
@@ -767,13 +729,6 @@ def log_reward_modal_diagnostics(driver, logger_adapter):
 
 def check_in_daily_reward(driver, wait, logger_adapter, *, manual_timeout=0,
                           confirmation_timeout=60, cap_timeout=120):
-    from selenium.common.exceptions import StaleElementReferenceException
-
-    modules = import_selenium_modules()
-    EC, By = modules['EC'], modules['By']
-    TimeoutException = modules['TimeoutException']
-    WebDriverWait = modules['WebDriverWait']
-
     task_locator = (By.CSS_SELECTOR, "button.daily-check-in-task")
     reward_locator = (By.CSS_SELECTOR,
                       ".daily-check-in-modal button.daily-check-in__reward:has(.daily-check-in__icon--point)")
@@ -859,12 +814,19 @@ def check_in_daily_reward(driver, wait, logger_adapter, *, manual_timeout=0,
 
     previous_points = read_reward_points(driver)
     network = CheckInNetworkLog(driver, logger_adapter)
+    fallback_attempted = False
 
     def observed_completion(current_driver):
+        nonlocal fallback_attempted
         network.poll()
         result = completed(current_driver)
         if not result and network.cap_denial:
             raise CheckInAccessDenied(network.cap_denial)
+        if not result and network.claim_status == 400 and not fallback_attempted:
+            fallback_attempted = True
+            fallback = try_cap_token_fallback_submit(current_driver, completed, logger_adapter)
+            if fallback:
+                return fallback
         return result
 
     def observe(current_driver):
@@ -910,6 +872,9 @@ def check_in_daily_reward(driver, wait, logger_adapter, *, manual_timeout=0,
             attempted = attempt_cap_verification(
                 driver, observed_completion, logger_adapter,
                 completion_timeout=cap_timeout, trigger_timeout=min(10, cap_timeout))
+            if not attempted and not network.cap_denial and not fallback_attempted:
+                fallback_attempted = True
+                attempted = try_cap_token_fallback_submit(driver, observed_completion, logger_adapter)
             if attempted:
                 outcome = attempted
             else:
@@ -938,7 +903,6 @@ def check_in_daily_reward(driver, wait, logger_adapter, *, manual_timeout=0,
 
 
 def read_reward_points(driver):
-    By = import_selenium_modules()['By']
     points_heading = "//h3[.//a[contains(@href, '/account/reward/withdraw')]]"
     for heading in driver.find_elements(By.XPATH, points_heading):
         match = re.match(r"\s*([0-9][0-9,]*)\s*分", heading.text)
@@ -947,8 +911,6 @@ def read_reward_points(driver):
     return None
 
 def wait_for_reward_points(wait, previous_points=None):
-    TimeoutException = import_selenium_modules()['TimeoutException']
-
     def updated_balance(driver):
         points = read_reward_points(driver)
         # 用元组区分零积分和 WebDriverWait 的未就绪状态。
@@ -1007,12 +969,6 @@ def load_cookies(driver, account_id):
         return False
 
 def run_checkin(account_user=None, account_pwd=None):
-    modules = import_selenium_modules()
-    By = modules['By']
-    EC = modules['EC']
-    WebDriverWait = modules['WebDriverWait']
-    TimeoutException = modules['TimeoutException']
-    
     current_user = account_user or user
     current_pwd = account_pwd or pwd
     driver = None
@@ -1029,12 +985,12 @@ def run_checkin(account_user=None, account_pwd=None):
     try:
         logger_adapter.info(f"开始执行签到任务...")
         
-        logger_adapter.info("启动独立 Chrome 会话")
+        logger_adapter.info("启动独立 Chrome 会话（原生 CDP）")
         headless = resolve_headless_mode(logger_adapter)
         # 无人值守（CI/无头）没有可接手的人：等待人工之前先自行尝试完成 Cap。
         unattended = headless or os.getenv("GITHUB_ACTIONS", "").lower() == "true"
         manual_timeout = 0 if unattended else int(os.getenv("MANUAL_VERIFICATION_TIMEOUT", "180"))
-        driver = init_selenium(headless=headless)
+        driver = init_browser(headless=headless)
 
         wait = WebDriverWait(driver, timeout)
         
@@ -1120,44 +1076,11 @@ def run_checkin(account_user=None, account_pwd=None):
     finally:
         if driver is not None:
             try:
-                logger_adapter.info("正在关闭 WebDriver...")
-                try:
-                    driver.quit()
-                    logger_adapter.info("WebDriver 已安全关闭")
-                except Exception as e:
-                    logger_adapter.error(f"关闭 WebDriver 时出错: {e}")
-                
-                time.sleep(1)
-                
-                try:
-                    if hasattr(driver, 'service') and driver.service.process:
-                        process = driver.service.process
-                        pid = process.pid
-                        
-                        if os.name == 'posix' and pid:
-                            try:
-                                subprocess.run(['pkill', '-9', '-P', str(pid)], stderr=subprocess.DEVNULL)
-                            except Exception:
-                                pass
-
-                        if process.poll() is None:
-                            process.terminate()
-                            try:
-                                process.wait(timeout=2)
-                            except subprocess.TimeoutExpired:
-                                process.kill()
-                                process.wait()
-                            logger_adapter.info(f"已终止 ChromeDriver 进程 (PID: {pid})")
-                except Exception as e:
-                    logger_adapter.debug(f"清理 ChromeDriver 进程时出错: {e}")
-                        
+                logger_adapter.info("正在关闭 Chrome 会话...")
+                driver.quit()
+                logger_adapter.info("Chrome 会话已安全关闭")
             except Exception as e:
-                logger_adapter.error(f"WebDriver 清理过程出现异常: {e}")
-        
-        try:
-            unload_selenium_modules()
-        except:
-            pass
+                logger_adapter.error(f"关闭 Chrome 会话时出错: {e}")
 
 def parse_accounts():
     usernames_raw = os.getenv("RAINYUN_USER", "").replace("\r\n", "\n").replace("\r", "\n")
@@ -1275,10 +1198,13 @@ def run_all_accounts():
             logger.info(f"  - {masked_user}: 重试 {count} 次, 最终{final_status}")
     
     failed_count = len(accounts) - success_count
+    notify_enabled = os.getenv("NOTIFY_ENABLED", "true").lower() != "false"
     notify_only_failure = os.getenv("NOTIFY_ONLY_FAILURE", "false").lower() == "true"
     
     if accounts:
-        if notify_only_failure and failed_count == 0:
+        if not notify_enabled:
+            logger.info("已禁用推送通知（NOTIFY_ENABLED=false）")
+        elif notify_only_failure and failed_count == 0:
             logger.info("所有账号签到成功，跳过推送通知（NOTIFY_ONLY_FAILURE=true）")
         else:
             try:

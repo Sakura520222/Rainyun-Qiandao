@@ -2,9 +2,7 @@ import logging
 import unittest
 from unittest.mock import MagicMock
 
-from selenium.common.exceptions import TimeoutException
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
+from cdp_driver import BrowserTimeoutError as TimeoutException, BrowserWait as WebDriverWait, By
 
 import rainyun
 

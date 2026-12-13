@@ -9,9 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 from urllib.parse import urlsplit, urlunsplit
 
-from selenium.common.exceptions import TimeoutException
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
+from cdp_driver import BrowserTimeoutError as TimeoutException, BrowserWait as WebDriverWait, By
 
 import rainyun
 
@@ -64,10 +62,14 @@ class CapWidget extends HTMLElement {
       window.capClicks = (window.capClicks || 0) + 1;
       if (window.capTrustedClick === undefined) window.capTrustedClick = event.isTrusted === true;
       if (scenario === 'cap-solved') setTimeout(finishClaim, 300);
+      if (scenario === 'cap-fallback') {
+        document.dispatchEvent(new CustomEvent('solve', {detail: {token: 'fixture-cap-token'}}));
+        setTimeout(() => post('user/reward/tasks'), 150);
+      }
       if (scenario === 'cap-rejected') {
         document.dispatchEvent(new CustomEvent('error', {
           detail: {isCap: true, code: 'cap_rejected', message: 'fixture-private-detail'}}));
-        console.error('cap fixture: redeem rejected');
+        post('cap-error');
       }
     };
     this.attachShadow({mode: 'open'}).appendChild(button);
@@ -165,12 +167,23 @@ class FixtureSite(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.endswith("/page"):
             self.server.visits[self.path] += 1
-            self.respond(200, PAGE, "text/html; charset=utf-8")
+            body = PAGE
+            if self.path.startswith("/cap-fallback/") and self.server.posts["/cap-fallback/user/reward/tasks"] >= 2:
+                body = PAGE.replace(
+                    b'<p class="daily-check-in__status" hidden>',
+                    b'<p class="daily-check-in__status">',
+                ).replace(
+                    '<span id="badge">去签到</span>'.encode("utf-8"),
+                    '<span id="badge">已完成</span>'.encode("utf-8"),
+                ).replace('100分'.encode("utf-8"), '600分'.encode("utf-8"))
+            self.respond(200, body, "text/html; charset=utf-8")
         else:
             self.respond(404)
 
     def do_POST(self):
         path = urlsplit(self.path).path
+        length = int(self.headers.get("Content-Length") or "0")
+        raw_body = self.rfile.read(length) if length > 0 else b""
         self.server.posts[path] += 1
         if path.endswith("/challenge"):
             self.respond(403, b"fixture-private-body", headers=(
@@ -178,6 +191,16 @@ class FixtureSite(BaseHTTPRequestHandler):
                 ("CF-Mitigated", "challenge"), ("Set-Cookie", "fixture-private-cookie=1"),
                 ("X-Correlation-ID", "fixture-private-malformed-id"),
             ))
+        elif path == "/cap-rejected/cap-error":
+            self.respond(403, b"cap-rejected")
+        elif path == "/cap-fallback/user/reward/tasks":
+            if self.server.posts[path] == 1:
+                self.respond(400, b'{"code":10004}')
+            else:
+                payload = json.loads(raw_body.decode("utf-8"))
+                self.assert_fallback_payload = payload
+                self.server.fallback_payloads.append(payload)
+                self.respond(200, b'{"code":200}')
         elif path == "/claim-denied/user/reward/tasks":
             self.respond(403, headers=(("X-Correlation-ID", CLAIM_ID),))
         elif path == "/claim-late/user/reward/tasks" or path == "/claim-pending/user/reward/tasks":
@@ -247,14 +270,15 @@ class CheckInBrowserTest(unittest.TestCase):
         cls.site = ThreadingHTTPServer(("127.0.0.1", 0), FixtureSite)
         cls.site.visits = Counter()
         cls.site.posts = Counter()
+        cls.site.fallback_payloads = []
         cls.origin = f"http://127.0.0.1:{cls.site.server_port}"
         threading.Thread(target=cls.site.serve_forever, daemon=True).start()
         cls.addClassCleanup(cls.site.server_close)
         cls.addClassCleanup(cls.site.shutdown)
-        headless = rainyun.init_selenium(headless=True)
+        headless = rainyun.init_browser(headless=True)
         cls.addClassCleanup(headless.quit)
         cls.headless = FixtureDriver(headless, cls.origin)
-        visible = rainyun.init_selenium(headless=False)
+        visible = rainyun.init_browser(headless=False)
         cls.addClassCleanup(visible.quit)
         cls.visible = FixtureDriver(visible, cls.origin)
 
@@ -283,10 +307,40 @@ class CheckInBrowserTest(unittest.TestCase):
             self.assertFalse(rainyun.browser_is_headless())
         with patch.dict(os.environ, {"HEADLESS": "", "GITHUB_ACTIONS": "true"}):
             self.assertTrue(rainyun.browser_is_headless())
-        # AutomationControlled 关闭后 Chrome 不再暴露 navigator.webdriver，
-        # Cap 才不会按 automated_browser 中止提交（instr_blocked）
-        self.assertFalse(self.visible.execute_script("return navigator.webdriver"))
+        # AutomationControlled 关闭且脱离 chromedriver 后：不暴露 webdriver、
+        # 无 cdc_/$cdc_ 与 UtilityScript.、有 window.chrome、CDP console trap 为 false
+        self.assertIs(self.visible.execute_script("return navigator.webdriver"), False)
         self.assertNotIn("HeadlessChrome/", self.visible.execute_script("return navigator.userAgent"))
+        signals = self.visible.execute_script("""
+            const winCdc = Object.getOwnPropertyNames(window).filter(
+                k => /^(cdc_|\\$cdc_|puppeteer_)/.test(k) || /_(Array|Promise|Symbol)$/.test(k)
+            );
+            const docCdc = Object.getOwnPropertyNames(document).filter(
+                k => /^(cdc_|\\$cdc_)/.test(k) || /selenium|webdriver/.test(k)
+            );
+            const stack = (new Error()).stack || '';
+            const cdpTrap = (function(E,C,w,n){
+                var p=0,k=0,e,m='[cap] probe',s=Object.getOwnPropertyDescriptor(E,'prepareStackTrace');
+                if(!s||s.configurable){
+                    Object.defineProperty(E,'prepareStackTrace',{configurable:true,writable:true,value:function(x){if(x===e)p++;return String(x)}});
+                    try{for(var i=0;i<3;i++){e=new E(m);C.debug(e)}}finally{if(s)Object.defineProperty(E,'prepareStackTrace',s);else delete E.prepareStackTrace}
+                }
+                var X=class extends E{get name(){k++;return 'Error'}};
+                for(var j=0;j<3;j++)C.debug(new X(m));
+                return p>0||(k>6&&(typeof w.chrome!=='undefined'||!!n.userAgentData));
+            })(Error,console,window,navigator);
+            return {
+                winCdc, docCdc,
+                hasChrome: typeof window.chrome !== 'undefined',
+                hasUtilityStack: stack.includes('UtilityScript.') || stack.includes('pptr:'),
+                cdpTrap
+            };
+        """)
+        self.assertEqual(signals["winCdc"], [])
+        self.assertEqual(signals["docCdc"], [])
+        self.assertTrue(signals["hasChrome"])
+        self.assertFalse(signals["hasUtilityStack"])
+        self.assertFalse(signals["cdpTrap"])
 
     def test_disabled_card_reports_already_signed_in_without_clicks(self):
         driver = self.open_page("already")
@@ -356,6 +410,17 @@ class CheckInBrowserTest(unittest.TestCase):
         self.assertIs(driver.execute_script("return window.capTrustedClick"), True)
         self.assertEqual(self.site.posts["/cap-solved/user/reward/tasks"], 1)
 
+    def test_cap_fallback_submit_recovers_when_frontend_returns_400(self):
+        driver = self.open_page("cap-fallback")
+        with patch.object(rainyun, "CAP_REWARD_CLAIM_URL", f"{self.origin}/cap-fallback/user/reward/tasks"):
+            result = self.check_in(driver, cap_timeout=6)
+        self.assertEqual(result, rainyun.DailyReward(600))
+        self.assertEqual(self.site.posts["/cap-fallback/user/reward/tasks"], 2)
+        self.assertEqual(
+            self.site.fallback_payloads,
+            [{"task_name": "每日签到", "reward": "point", "cap_token": "fixture-cap-token"}],
+        )
+
     def test_unattended_cap_rejection_reports_events_and_console_errors(self):
         driver = self.open_page("cap-rejected")
         with self.assertLogs(self.logger, "INFO") as logs:
@@ -411,7 +476,7 @@ class CheckInBrowserTest(unittest.TestCase):
         self.assertEqual(self.site.visits["/denied/page"], 1)
         self.assertEqual(self.site.posts["/denied/challenge"], 1)
         output = "\n".join(logs.output)
-        self.assertRegex(output, r"UTC=\d{4}-\d{2}-\d{2}T[\d:.]+Z time_source=chromedriver")
+        self.assertRegex(output, r"UTC=\d{4}-\d{2}-\d{2}T[\d:.]+Z time_source=cdp")
         self.assertIn("site=cap.rainyun.cn stage=CAP 获取挑战 HTTP=403 server=nginx", output)
         self.assertIn(f"mitigation=cf-mitigated:challenge cf-ray=8411d9085ecd5d7c-LHR x-request-id={CHALLENGE_ID}", output)
         self.assertNotIn(SUCCESS_ID, output)
@@ -459,3 +524,17 @@ class CheckInBrowserTest(unittest.TestCase):
         with self.assertRaisesRegex(rainyun.CheckInUnconfirmed, "仍未确认签到成功"):
             self.check_in(driver)
         self.assertEqual(self.site.posts["/points-only/user/reward/tasks"], 1)
+
+    def test_cookie_roundtrip_via_native_cdp(self):
+        driver = self.open_page("already")
+        driver.add_cookie({
+            "name": "rainyun_test_cookie",
+            "value": "ok_value",
+            "domain": "127.0.0.1",
+            "path": "/",
+            "expiry": int(time.time()) + 3600,
+        })
+        cookies = {c["name"]: c for c in driver.get_cookies()}
+        self.assertIn("rainyun_test_cookie", cookies)
+        self.assertEqual(cookies["rainyun_test_cookie"]["value"], "ok_value")
+        self.assertIn("expiry", cookies["rainyun_test_cookie"])
