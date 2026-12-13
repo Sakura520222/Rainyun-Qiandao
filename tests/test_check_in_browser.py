@@ -283,7 +283,9 @@ class CheckInBrowserTest(unittest.TestCase):
             self.assertFalse(rainyun.browser_is_headless())
         with patch.dict(os.environ, {"HEADLESS": "", "GITHUB_ACTIONS": "true"}):
             self.assertTrue(rainyun.browser_is_headless())
-        self.assertTrue(self.visible.execute_script("return navigator.webdriver"))
+        # AutomationControlled 关闭后 Chrome 不再暴露 navigator.webdriver，
+        # Cap 才不会按 automated_browser 中止提交（instr_blocked）
+        self.assertFalse(self.visible.execute_script("return navigator.webdriver"))
         self.assertNotIn("HeadlessChrome/", self.visible.execute_script("return navigator.userAgent"))
 
     def test_disabled_card_reports_already_signed_in_without_clicks(self):

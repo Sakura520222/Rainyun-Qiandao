@@ -147,6 +147,15 @@ def init_selenium(proxy: str = None, *, headless=None):
     ops.add_argument("--disable-dev-shm-usage")
     ops.add_argument("--disable-extensions")
     ops.add_argument("--disable-plugins")
+    # 告知 Chrome 不暴露自动化特征（navigator.webdriver 等）：Cap 的 instrumentation
+    # 会按 automated_browser 直接中止提交（instr_blocked）。干净模式下不靠 JS 篡改
+    # webdriver，用这个启动参数即可；2026-12-13 实站运行 49072732210 验证了缺失后果。
+    ops.add_argument("--disable-blink-features=AutomationControlled")
+    ops.add_argument("--no-first-run")
+    ops.add_argument("--no-default-browser-check")
+    # 中文环境与真实浏览器一致，避免语言指纹与 Cap 采集的环境特征冲突
+    ops.add_argument("--lang=zh-CN")
+    ops.add_argument("--accept-lang=zh-CN,zh")
     # 禁用后台节流（常开）：Cap 的 instrumentation 脚本运行在隐藏 iframe 里，
     # Chrome 对隐藏页面/iframe 的定时器节流会让脚本无法在 20 秒内应答（instr_timeout），
     # 表现为「能点到验证按钮但 PoW 永不完成」，与是否无头无关。
@@ -528,7 +537,10 @@ def drain_cap_console_errors(driver, logger_adapter):
     for entry in entries:
         message = entry.get("message") or ""
         level = entry.get("level")
-        if level in ("SEVERE", "WARNING"):
+        low = message.lower()
+        # 只保留与签到/Cap 相关的告警，过滤第三方库与页面加载的常规噪音（与上游一致）
+        if level in ("SEVERE", "WARNING") and any(
+                keyword in low for keyword in ("cap", "reward", "redeem", "400", "403", "error", "abort")):
             logger_adapter.warning("浏览器日志 [%s]: %s", level, message[:300])
 
 

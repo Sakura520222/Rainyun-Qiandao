@@ -76,6 +76,16 @@ class BrowserLaunchEnvironmentTest(unittest.TestCase):
         self.assertIn("--headless", self.launch_arguments({}, headless=True)[0])
         self.assertNotIn("--headless", self.launch_arguments({}, headless=False)[0])
 
+    def test_automation_flag_and_locale_match_real_browser(self):
+        # Cap 按 automated_browser 中止提交（instr_blocked），Chrome 不得暴露
+        # navigator.webdriver；语言指纹与真实中文环境一致
+        args, _ = self.launch_arguments({})
+        self.assertIn("--disable-blink-features=AutomationControlled", args)
+        self.assertIn("--lang=zh-CN", args)
+        self.assertIn("--accept-lang=zh-CN,zh", args)
+        self.assertIn("--no-first-run", args)
+        self.assertIn("--no-default-browser-check", args)
+
     def test_browser_console_log_collected_for_cap_diagnostics(self):
         _, options = self.launch_arguments({})
         options.set_capability.assert_called_once_with(
