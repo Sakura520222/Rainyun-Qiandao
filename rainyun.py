@@ -165,6 +165,11 @@ def init_selenium(proxy: str = None, *, headless=None):
     ops.add_argument("--disable-features=CalculateNativeWinOcclusion")
     # browser 日志采集 Cap 失败的 console 错误，performance 用于网络请求诊断
     ops.set_capability("goog:loggingPrefs", {"performance": "ALL", "browser": "ALL"})
+    # chromedriver 默认追加 --enable-automation，会重新打开 AutomationControlled，
+    # 使上面的启动参数失效、navigator.webdriver 仍为 true（实站按 automated_browser
+    # 中止提交）。排除该开关并停用自动化扩展，启动参数才真正生效。
+    ops.add_experimental_option("excludeSwitches", ["enable-automation"])
+    ops.add_experimental_option("useAutomationExtension", False)
 
     if proxy:
         ops.add_argument(f"--proxy-server=http://{proxy}")
@@ -642,6 +647,12 @@ def attempt_cap_verification(driver, completed, logger_adapter, *,
     等待期间周期采样 __capEvents 与 console 错误用于诊断。
     """
     install_cap_event_listeners(driver)
+    try:
+        # 记录自动化特征实测值：instr_blocked 时用于确认 navigator.webdriver 是否暴露
+        webdriver_flag = driver.execute_script("return navigator.webdriver")
+        logger_adapter.info("navigator.webdriver=%s", webdriver_flag)
+    except Exception:
+        pass
     # 默认 solver 数可能占满全部核心，让 instrumentation 脚本抢不到 CPU
     # 而在 20 秒内无法应答（instr_timeout），限制为 2 个 worker。
     try:
