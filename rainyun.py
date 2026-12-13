@@ -682,6 +682,43 @@ def wait_for_human(driver, condition, manual_timeout, logger_adapter, action):
         raise CheckInManualVerification(f"{action}等待人工验证超时，页面尚未确认完成") from None
 
 
+def log_reward_modal_diagnostics(driver, logger_adapter):
+    """选择奖励超时时的结构诊断，返回弹窗标题文案（读取失败返回 None）。
+
+    前置条件（绑定/实名）只体现在弹窗标题，选项文案变化也会导致匹配失败；
+    不输出这些内容就无法区分「弹窗没打开」「选项不匹配」和「需前置条件」。
+    仅输出签到弹窗内的提示文案，不含请求参数。
+    """
+    By = import_selenium_modules()['By']
+    title_text = None
+    try:
+        modals = driver.find_elements(By.CSS_SELECTOR, ".daily-check-in-modal")
+        logger_adapter.warning("奖励选择超时诊断: 弹窗数量=%d", len(modals))
+        for title in driver.find_elements(
+                By.CSS_SELECTOR,
+                ".daily-check-in-modal .daily-check-in__title, .daily-check-in-modal h4"):
+            text = " ".join((title.text or "").split())
+            if text and title_text is None:
+                title_text = text
+                logger_adapter.warning("弹窗标题: [%s]", text[:40])
+        options = []
+        for option in driver.find_elements(
+                By.CSS_SELECTOR, ".daily-check-in-modal button.daily-check-in__reward"):
+            try:
+                state = ("显示" if option.is_displayed() else "隐藏",
+                         "启用" if option.is_enabled() else "禁用")
+                aria = option.get_dom_attribute("aria-disabled")
+                if aria is not None:
+                    state = state + (f"aria-disabled={aria}",)
+                options.append(f"[{' '.join(state)}] {' '.join((option.text or '').split())[:24]}")
+            except Exception:
+                options.append("[读取失败]")
+        logger_adapter.warning("奖励选项: %s", "; ".join(options) if options else "未找到")
+    except Exception as diag_error:
+        logger_adapter.warning("奖励选择诊断失败: %s", type(diag_error).__name__)
+    return title_text
+
+
 def check_in_daily_reward(driver, wait, logger_adapter, *, manual_timeout=0,
                           confirmation_timeout=60, cap_timeout=120):
     from selenium.common.exceptions import StaleElementReferenceException
@@ -759,8 +796,16 @@ def check_in_daily_reward(driver, wait, logger_adapter, *, manual_timeout=0,
             pass
         return False
 
-    reward = wait.until(lambda current_driver: completed(current_driver) or clickable_reward(current_driver),
-                        "签到弹窗中的 500 积分奖励不可领取")
+    try:
+        reward = wait.until(lambda current_driver: completed(current_driver) or clickable_reward(current_driver),
+                            "签到弹窗中的 500 积分奖励不可领取")
+    except TimeoutException:
+        title = log_reward_modal_diagnostics(driver, logger_adapter)
+        if title and any(keyword in title for keyword in ("绑定", "实名")):
+            # 前置条件未满足时重试不会改变结果，直接给出不可重试的明确结论
+            raise CheckInBindingRequired(
+                f"每日签到需完成前置条件：{title[:30]}，请在雨云网页按提示完成") from None
+        raise
     if isinstance(reward, str):
         return already_signed_in()
 
