@@ -66,7 +66,7 @@ jobs:
       - name: 安装Chrome和ChromeDriver
         run: |
           sudo apt-get update
-          sudo apt-get install -y google-chrome-stable curl unzip jq
+          sudo apt-get install -y google-chrome-stable curl unzip jq xvfb xauth
           
           CHROME_FULL_VERSION=$(google-chrome --version | grep -oP '\d+\.\d+\.\d+\.\d+')
           CHROME_MILESTONE=$(echo "$CHROME_FULL_VERSION" | cut -d'.' -f1)
@@ -133,7 +133,10 @@ jobs:
       
       - name: 执行签到脚本
        # 开启debug查看完整过程
-        run: python rainyun.py
+        # 2026-12 起签到需完成 Cap 的 PoW 计算，无头浏览器下该环节无法完成，
+        # 故用 Xvfb 提供虚拟显示，让 Chrome 以有头模式运行（窗口 1260x900，
+        # 需严格小于 Xvfb 屏幕 1280x1024）。HEADLESS=false 与 DISPLAY 配合生效。
+        run: xvfb-run -a -s "-screen 0 1280x1024x24" python rainyun.py
         env:
           # 请在GitHub仓库的Settings > Secrets and variables > Actions中设置这些密钥
           RAINYUN_USER: ${{ secrets.RAINYUN_USER }}
@@ -166,8 +169,8 @@ jobs:
           # 7. Server 酱推送 - 可选配置
           PUSH_KEY: ${{ secrets.PUSH_KEY }}  # Server 酱密钥（兼容旧版/Turbo版）
           
-          # 设置无头模式环境变量
-          HEADLESS: "true"
+          # 有头模式：由 xvfb-run 提供 DISPLAY，需显式关闭无头（Cap PoW 必需）
+          HEADLESS: "false"
           # 启用调试日志
           DEBUG: "false"
           # 确保使用系统路径中的ChromeDriver

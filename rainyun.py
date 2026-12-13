@@ -113,9 +113,27 @@ def cleanup_zombie_processes():
         logger.debug(f"僵尸进程清理失败: {e}")
 
 def browser_is_headless():
+    # 显式 HEADLESS 优先于 CI 默认值：工作流在 Xvfb 上以有头模式跑 Cap（HEADLESS=false），
+    # 无头下 Cap 的 PoW 无法完成，不能用 GITHUB_ACTIONS 覆盖显式配置。
+    headless = os.getenv("HEADLESS")
+    if headless not in (None, ""):
+        return headless.lower() == "true"
     if os.getenv("GITHUB_ACTIONS", "").lower() == "true":
         return True
-    return os.getenv("HEADLESS", os.getenv("LINUX_MODE", "true")).lower() == "true"
+    return os.getenv("LINUX_MODE", "true").lower() == "true"
+
+
+def resolve_headless_mode(logger_adapter):
+    # Linux 下 HEADLESS=false 需要 X 显示（工作流由 xvfb-run 提供 DISPLAY）；
+    # 没有显示时 Chrome 有头启动会直接失败，回退无头并告警。
+    # 无头下 Cap PoW 无法完成，失败时会附带完整诊断。
+    headless = browser_is_headless()
+    if not headless and os.name == "posix" and not os.getenv("DISPLAY"):
+        logger_adapter.error(
+            "HEADLESS=false 但未检测到 DISPLAY，回退无头模式：Cap PoW 无法完成，"
+            "Linux 环境请安装 xvfb 并用 xvfb-run 运行")
+        return True
+    return headless
 
 
 def init_selenium(proxy: str = None, *, headless=None):
@@ -129,7 +147,15 @@ def init_selenium(proxy: str = None, *, headless=None):
     ops.add_argument("--disable-dev-shm-usage")
     ops.add_argument("--disable-extensions")
     ops.add_argument("--disable-plugins")
-    ops.set_capability("goog:loggingPrefs", {"performance": "ALL"})
+    # 禁用后台节流（常开）：Cap 的 instrumentation 脚本运行在隐藏 iframe 里，
+    # Chrome 对隐藏页面/iframe 的定时器节流会让脚本无法在 20 秒内应答（instr_timeout），
+    # 表现为「能点到验证按钮但 PoW 永不完成」，与是否无头无关。
+    ops.add_argument("--disable-background-timer-throttling")
+    ops.add_argument("--disable-backgrounding-occluded-windows")
+    ops.add_argument("--disable-renderer-backgrounding")
+    ops.add_argument("--disable-features=CalculateNativeWinOcclusion")
+    # browser 日志采集 Cap 失败的 console 错误，performance 用于网络请求诊断
+    ops.set_capability("goog:loggingPrefs", {"performance": "ALL", "browser": "ALL"})
 
     if proxy:
         ops.add_argument(f"--proxy-server=http://{proxy}")
@@ -138,7 +164,12 @@ def init_selenium(proxy: str = None, *, headless=None):
     if os.getenv("DEBUG", "false").lower() == "true":
         ops.add_experimental_option("detach", True)
 
-    ops.add_argument("--window-size=1920,1080")
+    # 窗口必须严格小于 Xvfb 屏幕（工作流为 1280x1024x24）：Cap 会校验
+    # window_exceeds_screen，窗口超出虚拟屏幕时 redeem 会被服务端拒绝（403）。
+    # 宽度刻意留 20px 余量，不依赖「相等不算超出」的隐含假设。
+    # 不注入伪造 --user-agent：UA 与 navigator.userAgentData 矛盾会被 Cap
+    # 判定环境篡改（natives_tampered），PoW 无法完成，原生 UA 与真实内核一致才可通过。
+    ops.add_argument("--window-size=1260,900")
 
     if headless is None:
         headless = browser_is_headless()
@@ -434,6 +465,203 @@ class CheckInNetworkLog:
         return next((request.failure for request in reversed(self.cap_requests.values()) if request.failure), None)
 
 
+CAP_EVENT_INSTALL_JS = """
+    window.__capEvents = window.__capEvents || [];
+    if (!window.__capDiagInstalled) {
+      window.__capDiagInstalled = true;
+      document.addEventListener('solve', function(e){
+        try { window.__capEvents.push({t:'solve', d:String(JSON.stringify(e.detail||{})).slice(0,160)}); } catch(_) {}
+      }, true);
+      document.addEventListener('error', function(e){
+        try { var d = e.detail||{}; if (d && d.isCap) { window.__capEvents.push({t:'error', c:String(d.code||''), m:String(d.message||'').slice(0,120)}); } } catch(_) {}
+      }, true);
+    }
+"""
+
+CAP_WORKER_COUNT_JS = (
+    "const w=document.querySelector('cap-widget');"
+    "if(w) w.setAttribute('data-cap-worker-count','2');")
+
+CAP_TRIGGER_POINT_JS = """
+    const host = arguments[0];
+    const root = host.shadowRoot;
+    if (!root) return 'no-shadow-root';
+    const t = root.querySelector('.captcha-trigger');
+    if (!t) return 'no-trigger';
+    if (t.hasAttribute('disabled')) return 'disabled';
+    const t_rect = t.getBoundingClientRect();
+    const h_rect = host.getBoundingClientRect();
+    if (!(t_rect.width > 0 && t_rect.height > 0 && h_rect.width > 0 && h_rect.height > 0)) return 'hidden';
+    return JSON.stringify({
+        x: t_rect.x + t_rect.width / 2,
+        y: t_rect.y + t_rect.height / 2,
+        hostX: h_rect.x + h_rect.width / 2,
+        hostY: h_rect.y + h_rect.height / 2
+    });
+"""
+
+
+def install_cap_event_listeners(driver):
+    # 注入 solve/error 事件监听：Cap 的失败原因（PoW 超时、校验被拒）只能通过
+    # 组件事件获取，仅看 DOM 状态无法区分「PoW 算完被拒」与「没算完」。
+    try:
+        driver.execute_script(CAP_EVENT_INSTALL_JS)
+    except Exception:
+        pass
+
+
+def read_cap_events(driver):
+    try:
+        return driver.execute_script(
+            "return JSON.stringify((window.__capEvents || []).slice(-6));")
+    except Exception:
+        return None
+
+
+def drain_cap_console_errors(driver, logger_adapter):
+    # 采集浏览器 console 错误：redeem 403、PoW 失败通常会先写 console。
+    # get_log 取后清空，每次只输出新增条目；只保留告警级别，避免刷屏。
+    try:
+        entries = driver.get_log("browser") or []
+    except Exception:
+        return
+    for entry in entries:
+        message = entry.get("message") or ""
+        level = entry.get("level")
+        if level in ("SEVERE", "WARNING"):
+            logger_adapter.warning("浏览器日志 [%s]: %s", level, message[:300])
+
+
+def report_cap_failure(driver, logger_adapter, headline):
+    # CAP 明确失败的完整诊断：__capEvents 区分「PoW 算完被拒（有 solve）」
+    # 与「没算完（为空）」，console 错误补充组件自身的报错。
+    logger_adapter.warning("%s", headline)
+    events = read_cap_events(driver)
+    logger_adapter.warning("Cap 事件: %s", events if events is not None else "读取失败")
+    drain_cap_console_errors(driver, logger_adapter)
+
+
+def _cap_human_move(driver, times=3):
+    """点击验证按钮前产生少量真实鼠标移动。
+
+    Cap 会采集行为特征：零鼠标位移的点击容易被判定为脚本触发，表现为组件
+    能点到、随后消失，但 PoW 结果不被服务端接受、弹窗状态不变。
+    这里只在页面空白区域做小幅移动，不点击任何元素。
+    """
+    from selenium.webdriver.common.action_chains import ActionChains
+    try:
+        body = driver.find_element("tag name", "body")
+        # 落点按窗口尺寸动态取页面中下部：避开顶部导航栏（hover 到导航项可能弹出
+        # 下拉菜单遮挡签到弹窗与 Cap 组件）。用相对比例而非固定坐标，
+        # 避免换窗口尺寸后坐标落到视口之外。
+        try:
+            size = driver.get_window_size()
+            width, height = int(size.get("width", 1260)), int(size.get("height", 900))
+        except Exception:
+            width, height = 1260, 900
+        # move_to_element_with_offset 的偏移若超出 body 的可视尺寸，鼠标会落到
+        # 元素外、轨迹等于没动。取 body 与窗口的较小值作为可用范围。
+        try:
+            rect = body.rect or {}
+            body_w = int(rect.get("width") or 0)
+            body_h = int(rect.get("height") or 0)
+        except Exception:
+            body_w = body_h = 0
+        span_w = min(width, body_w) if body_w > 0 else width
+        span_h = min(height, body_h) if body_h > 0 else height
+        for _ in range(times):
+            x = random.randint(int(span_w * 0.25), max(int(span_w * 0.25) + 1, int(span_w * 0.70)))
+            y = random.randint(int(span_h * 0.45), max(int(span_h * 0.45) + 1, int(span_h * 0.75)))
+            ActionChains(driver).move_to_element_with_offset(body, x, y).perform()
+            time.sleep(random.uniform(0.08, 0.22))
+    except Exception:
+        pass
+
+
+def click_cap_trigger_with_pointer(driver, wait_seconds, logger_adapter):
+    """用真实输入事件点击 Cap 验证组件的触发按钮。
+
+    cap-widget 是自定义元素 + open shadow DOM，触发按钮位于 shadowRoot 的
+    .captcha-trigger，点击后才开始 PoW 计算；widget 就绪前带 disabled 属性。
+    不能用 JS click：零鼠标位移的合成点击会被 Cap 判定为脚本行为，
+    PoW 结果不被服务端接受。ActionChains 走浏览器输入管线，与真人点击等价；
+    W3C 元素原点的偏移相对元素可视中心点，先换算触发按钮中心相对 widget 中心。
+    """
+    from selenium.webdriver.common.action_chains import ActionChains
+    By = import_selenium_modules()['By']
+    deadline = time.time() + wait_seconds
+    last_state = "init"
+    while time.time() < deadline:
+        try:
+            widgets = driver.find_elements(By.CSS_SELECTOR, "cap-widget")
+        except Exception:
+            widgets = []
+        for widget in widgets:
+            try:
+                state = driver.execute_script(CAP_TRIGGER_POINT_JS, widget)
+            except Exception:
+                continue
+            if isinstance(state, str) and not state.startswith("{"):
+                # 状态字符串：no-shadow-root / no-trigger / disabled / hidden
+                last_state = state
+                continue
+            try:
+                target = json.loads(state)
+                offset_x = int(round(target["x"] - target["hostX"]))
+                offset_y = int(round(target["y"] - target["hostY"]))
+                ActionChains(driver).move_to_element_with_offset(
+                    widget, offset_x, offset_y).click().perform()
+            except Exception:
+                continue
+            logger_adapter.info("已用真实输入事件点击 Cap 触发按钮，等待 PoW 计算")
+            return True
+        time.sleep(0.4)
+    logger_adapter.warning("未点击到 Cap 触发按钮（最后状态: %s）", last_state)
+    return False
+
+
+def attempt_cap_verification(driver, completed, logger_adapter, *,
+                             completion_timeout=120, trigger_timeout=10, poll_interval=2):
+    """无人值守尝试完成 Cap 人机验证，返回页面确认结果，未完成返回 None。
+
+    只做环境正确性修正：注入事件监听、限制 solver 线程数、真实鼠标位移与
+    真实输入点击。PoW 计算与服务端校验全部由 Cap 组件自身完成，不伪造、
+    不重放验证结果。上游实测 PoW 加领取约 13~35 秒，确认窗口放宽到 120 秒，
+    等待期间周期采样 __capEvents 与 console 错误用于诊断。
+    """
+    install_cap_event_listeners(driver)
+    # 默认 solver 数可能占满全部核心，让 instrumentation 脚本抢不到 CPU
+    # 而在 20 秒内无法应答（instr_timeout），限制为 2 个 worker。
+    try:
+        driver.execute_script(CAP_WORKER_COUNT_JS)
+    except Exception:
+        pass
+    _cap_human_move(driver)
+    if not click_cap_trigger_with_pointer(driver, trigger_timeout, logger_adapter):
+        report_cap_failure(driver, logger_adapter, "无人值守未点击到 Cap 触发按钮")
+        return None
+    deadline = time.time() + completion_timeout
+    last_events = None
+    while True:
+        try:
+            outcome = completed(driver)
+        except Exception:
+            report_cap_failure(driver, logger_adapter, "CAP 验证等待期间出现明确失败")
+            raise
+        if outcome:
+            return outcome
+        if time.time() >= deadline:
+            break
+        time.sleep(poll_interval)
+        events = read_cap_events(driver)
+        if events != last_events:
+            logger_adapter.info("Cap 事件采样: %s", events)
+            last_events = events
+        drain_cap_console_errors(driver, logger_adapter)
+    report_cap_failure(driver, logger_adapter, "Cap PoW 未能在确认窗口内完成")
+    return None
+
+
 def requires_human_verification(driver):
     modules = import_selenium_modules()
     By, EC = modules['By'], modules['EC']
@@ -454,7 +682,8 @@ def wait_for_human(driver, condition, manual_timeout, logger_adapter, action):
         raise CheckInManualVerification(f"{action}等待人工验证超时，页面尚未确认完成") from None
 
 
-def check_in_daily_reward(driver, wait, logger_adapter, *, manual_timeout=0, confirmation_timeout=60):
+def check_in_daily_reward(driver, wait, logger_adapter, *, manual_timeout=0,
+                          confirmation_timeout=60, cap_timeout=120):
     from selenium.common.exceptions import StaleElementReferenceException
 
     modules = import_selenium_modules()
@@ -580,12 +809,29 @@ def check_in_daily_reward(driver, wait, logger_adapter, *, manual_timeout=0, con
                 raise CheckInUnconfirmed("刷新后仍未确认签到成功") from None
 
     if outcome == "manual":
-        try:
-            outcome = wait_for_human(driver, observed_completion, manual_timeout, logger_adapter, "签到")
-        except CheckInManualVerification as error:
-            if network.failure:
-                raise CheckInManualVerification(f"{error}，{network.failure}") from None
-            raise
+        if manual_timeout <= 0:
+            # 无人值守（CI/无头）：不再直接退出「签到需人工验证」，按环境修正
+            # 自行尝试完成 Cap。失败时已附带 __capEvents 与 console 错误，
+            # 干净升级为人工验证报告；本地可见 Chrome 的人工接手保留为兜底
+            # （下方 manual_timeout > 0 分支）。
+            attempted = attempt_cap_verification(
+                driver, observed_completion, logger_adapter,
+                completion_timeout=cap_timeout, trigger_timeout=min(10, cap_timeout))
+            if attempted:
+                outcome = attempted
+            else:
+                message = "无人值守完成 Cap 验证失败，签到需要人工验证，请在雨云网页完成验证"
+                failure = network.failure or network.cap_denial
+                if failure:
+                    message = f"{message}，{failure}"
+                raise CheckInManualVerification(message) from None
+        else:
+            try:
+                outcome = wait_for_human(driver, observed_completion, manual_timeout, logger_adapter, "签到")
+            except CheckInManualVerification as error:
+                if network.failure:
+                    raise CheckInManualVerification(f"{error}，{network.failure}") from None
+                raise
     if outcome == "already":
         return already_signed_in()
 
@@ -691,8 +937,10 @@ def run_checkin(account_user=None, account_pwd=None):
         logger_adapter.info(f"开始执行签到任务...")
         
         logger_adapter.info("启动独立 Chrome 会话")
-        headless = browser_is_headless()
-        manual_timeout = 0 if headless else int(os.getenv("MANUAL_VERIFICATION_TIMEOUT", "180"))
+        headless = resolve_headless_mode(logger_adapter)
+        # 无人值守（CI/无头）没有可接手的人：等待人工之前先自行尝试完成 Cap。
+        unattended = headless or os.getenv("GITHUB_ACTIONS", "").lower() == "true"
+        manual_timeout = 0 if unattended else int(os.getenv("MANUAL_VERIFICATION_TIMEOUT", "180"))
         driver = init_selenium(headless=headless)
 
         wait = WebDriverWait(driver, timeout)
@@ -976,7 +1224,7 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
     logger = logging.getLogger(__name__)
 
-    ver = "2.6"
+    ver = "2.7"
     logger.info("------------------------------------------------------------------")
     logger.info(f"雨云自动签到工作流 v{ver}")
     logger.info("------------------------------------------------------------------")

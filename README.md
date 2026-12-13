@@ -12,7 +12,7 @@
 
 ## 项目概述
 
-Rainyun-Qiandao-V2 使用 Selenium 在雨云网页上执行每日签到。站点要求人工验证时，请在雨云网页完成验证。
+Rainyun-Qiandao-V2 使用 Selenium 在雨云网页上执行每日签到。2026-12 起签到需完成 Cap 人机验证：脚本按上游验证过的环境配置（Xvfb 有头、原生 UA、窗口 1260x900、防定时器节流、真实输入点击）无人值守完成组件自带的 PoW，本地可见 Chrome 的人工接手保留为兜底。
 
 ## 功能特性
 
@@ -24,6 +24,17 @@ Rainyun-Qiandao-V2 使用 Selenium 在雨云网页上执行每日签到。站点
 - ✅ 支持在本地环境和 GitHub Actions 中运行
 - ✅ 集成 webdriver-manager 自动匹配 ChromeDriver
 - ✅ 详细的日志记录，便于排查问题
+
+### Cap 人机验证（2026-12 起必需）
+
+- ✅ CI 在 Xvfb 有头模式运行（`xvfb-run -a -s "-screen 0 1280x1024x24"`），`HEADLESS=false`；无头下 Cap 的 PoW 无法完成
+- ✅ 窗口 1260x900，严格小于 Xvfb 屏幕；窗口超屏会被 Cap 判定 `window_exceeds_screen`，redeem 返回 403
+- ✅ 使用 Chrome 原生 UA：伪造 UA 与 `navigator.userAgentData` 矛盾会被判 `natives_tampered`，PoW 无法完成
+- ✅ 常开四项防后台节流参数：隐藏 iframe 里的 Cap instrumentation 脚本不被定时器节流，避免 `instr_timeout`
+- ✅ solver 线程数限制为 2（`data-cap-worker-count=2`），避免占满 CPU 让 instrumentation 抢不到 CPU
+- ✅ 点击前真实鼠标位移，并以真实输入事件点击触发按钮：零位移 JS 点击会被判脚本行为，PoW 结果不被接受
+- ✅ 领取确认窗口 120 秒（上游实测 13~35 秒完成），期间周期采样 `__capEvents` 与浏览器 console 错误
+- ✅ Cap 明确失败时干净报告，日志附带 `__capEvents` 与 console 错误，可区分「PoW 算完被拒」与「没算完」
 
 ### 多账户支持
 - ✅ 支持多账户签到，每个账户独立运行，互不干扰
@@ -86,7 +97,7 @@ pip install -r requirements.txt
 
 ### 本地运行
 
-需要人工验证时，在运行脚本的终端设置 `HEADLESS=false`，例如 PowerShell 中执行 `$env:HEADLESS = "false"`，Bash 中执行 `export HEADLESS=false`。脚本选择积分奖励后，如出现「人机验证」，请在当前 Chrome 窗口点击「点击验证」并按网页提示操作。脚本最多等待 `MANUAL_VERIFICATION_TIMEOUT` 秒（默认 180 秒），以网页显示「已领取」或「已完成」确认本次结果。
+需要人工验证时，在运行脚本的终端设置 `HEADLESS=false`，例如 PowerShell 中执行 `$env:HEADLESS = "false"`，Bash 中执行 `export HEADLESS=false`。脚本选择积分奖励后，如出现「人机验证」，请在当前 Chrome 窗口点击「点击验证」并按网页提示操作。脚本最多等待 `MANUAL_VERIFICATION_TIMEOUT` 秒（默认 180 秒），以网页显示「已领取」或「已完成」确认本次结果。无人值守环境（GitHub Actions、无头模式或 `MANUAL_VERIFICATION_TIMEOUT=0`）没有可接手的人，脚本会先按上述环境修正自行尝试完成 Cap，失败时报告 `__capEvents` 与 console 错误。
 
 #### 方法一：通过环境变量配置
 
@@ -194,12 +205,12 @@ MAX_RETRIES=1
 |--------|------|--------|------|
 | RAINYUN_USER | 雨云用户名（支持多行，每行一个用户名） | - | ✅ |
 | RAINYUN_PASS | 雨云密码（支持多行，每行一个密码，需与用户名数量匹配） | - | ✅ |
-| HEADLESS | 设置为 `false` 可在本地打开 Chrome 窗口并人工接手 | true（兼容 `LINUX_MODE`） | ❌ |
-| MANUAL_VERIFICATION_TIMEOUT | 本地可见窗口等待人工验证的秒数 | 180 | ❌ |
+| HEADLESS | 设置为 `false` 并在有 X 显示（本地窗口或 Xvfb）时以有头模式运行，Cap 验证必需；显式设置优先于 CI 默认值 | true（兼容 `LINUX_MODE`） | ❌ |
+| MANUAL_VERIFICATION_TIMEOUT | 本地可见窗口等待人工验证的秒数；设为 0 表示无人值守自行尝试 Cap | 180 | ❌ |
 | DEBUG | 是否启用调试模式（true/false） | false | ❌ |
 | MAX_WORKERS | 最大并发线程数 | 2 | ❌ |
 | MAX_RETRIES | 最大重试次数 | 1 | ❌ |
-| GITHUB_ACTIONS | 在 GitHub Actions 环境中自动设置为 true，用于强制无头模式 | false | ❌ |
+| GITHUB_ACTIONS | 在 GitHub Actions 环境中自动设置为 true；仅在未显式设置 `HEADLESS` 时默认无头 | false | ❌ |
 | NOTIFY_ONLY_FAILURE | 仅在有失败账号时推送通知（true/false） | false | ❌ |
 
 ### 关键设置
@@ -260,7 +271,7 @@ MAX_RETRIES=1
 
 ### 3. 网页要求人工验证或 CAP 请求失败
 
-无人值守的签到遇到人工验证码、需绑定或 CAP HTTP 401/403 时，会报告对应状态并结束该账号的尝试。请按雨云网页提示完成验证或绑定后再签到。日志中的 HTTP 状态、浏览器错误码和取消标记用于排查请求失败。脚本分别报告「今日已签到」和「签到领取已确认」。
+无人值守的签到遇到 Cap 验证时，脚本先按环境修正自行尝试完成（注入 `solve`/`error` 事件监听、solver 限制为 2、真实鼠标位移与真实输入点击，确认窗口 120 秒）。失败、需绑定或 CAP HTTP 401/403 时会报告对应状态并结束该账号的尝试，日志附带 `__capEvents` 与浏览器 console 错误：有 `solve` 说明 PoW 算完但兑换被拒，为空说明没算完。本地可见 Chrome 的人工接手保留为兜底。日志中的 HTTP 状态、浏览器错误码和取消标记用于排查请求失败。脚本分别报告「今日已签到」和「签到领取已确认」。
 
 ### 4. 依赖安装失败
 
@@ -282,7 +293,8 @@ pip install -r requirements.txt
 
 - 确保 Chrome 和 ChromeDriver 版本匹配
 - 检查 GitHub Actions 日志中的错误信息
-- 项目已优化 Chrome 选项配置，支持 headless 模式
+- CI 用 Xvfb 有头模式运行 Chrome（无头下 Cap PoW 无法完成），本地 Linux 也请用 `xvfb-run -a -s "-screen 0 1280x1024x24"` 运行
+- 项目已配置防后台节流参数与 1260x900 窗口，满足 Cap 的环境校验
 
 ### 6. 多账户并发时出现端口冲突
 
@@ -297,6 +309,13 @@ pip install -r requirements.txt
 - Cookie 缓存
 
 ## 版本历史
+
+### v2.7 (2026-12-13)
+
+- ✨ 无人值守完成 Cap 人机验证：CI 改用 Xvfb 有头模式（`HEADLESS=false`），窗口 1260x900，原生 UA，常开防节流参数
+- ✨ 点击 Cap 触发按钮前注入 `solve`/`error` 事件监听（`__capEvents`），solver 限制为 2，真实鼠标位移 + 真实输入事件点击
+- ✨ 领取确认窗口放宽到 120 秒，期间周期采样 `__capEvents` 与 console 错误；失败时干净报告并附带诊断
+- ✅ 本地可见 Chrome 的人工接手模式保留为兜底
 
 ### v2.5 (2026-02-23)
 

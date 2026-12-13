@@ -29,6 +29,7 @@ PAGE = """<!doctype html><meta charset="utf-8">
 </div>
 <section id="verification" role="dialog" hidden>
   <h2>人机验证</h2>
+  <cap-widget id="cap" hidden></cap-widget>
   <button id="verify">点击验证</button>
   <form id="verification-form" hidden>
     <label>测试输入 <input id="confirmation" required></label>
@@ -50,6 +51,29 @@ const post = async (name, options) => {
 };
 window.clicks = {task:0, reward:0, verify:0, unrelated:0};
 document.querySelector('#unrelated').onclick = () => { clicks.unrelated++; };
+// Minimal stand-in for the cap-widget custom element: open shadow DOM with a
+// .captcha-trigger button, recording whether clicks arrive as trusted (real
+// input pipeline) events rather than JS-dispatched ones.
+class CapWidget extends HTMLElement {
+  connectedCallback() {
+    if (this.shadowRoot) return;
+    const button = document.createElement('button');
+    button.className = 'captcha-trigger';
+    button.textContent = '点击验证';
+    button.onclick = (event) => {
+      window.capClicks = (window.capClicks || 0) + 1;
+      if (window.capTrustedClick === undefined) window.capTrustedClick = event.isTrusted === true;
+      if (scenario === 'cap-solved') setTimeout(finishClaim, 300);
+      if (scenario === 'cap-rejected') {
+        document.dispatchEvent(new CustomEvent('error', {
+          detail: {isCap: true, code: 'cap_rejected', message: 'fixture-private-detail'}}));
+        console.error('cap fixture: redeem rejected');
+      }
+    };
+    this.attachShadow({mode: 'open'}).appendChild(button);
+  }
+}
+customElements.define('cap-widget', CapWidget);
 if (scenario === 'already' || scenario === 'bound-required') task.disabled = true;
 if (scenario === 'already') badge.textContent = '已完成';
 if (scenario === 'bound-required') badge.textContent = '需绑定';
@@ -72,7 +96,7 @@ async function finishClaim() {
   if (!(await post('user/reward/tasks')).ok) return;
   points.firstChild.data = '600分';
   if (scenario === 'card-claim' || scenario === 'claim-late') badge.textContent = '已完成';
-  if (scenario === 'assisted') document.querySelector('.daily-check-in__status').hidden = false;
+  if (scenario === 'assisted' || scenario === 'cap-solved') document.querySelector('.daily-check-in__status').hidden = false;
 }
 document.querySelector('#reward').onclick = async () => {
   clicks.reward++;
@@ -92,7 +116,10 @@ document.querySelector('#reward').onclick = async () => {
     case 'claim-late':
     case 'claim-pending':
     case 'points-only': await finishClaim(); break;
-    default: setTimeout(() => { document.querySelector('#verification').hidden = false; }, 350);
+    default: setTimeout(() => {
+      document.querySelector('#verification').hidden = false;
+      if (scenario.startsWith('cap-')) document.querySelector('#cap').hidden = false;
+    }, 350);
   }
 };
 document.querySelector('#verify').onclick = () => {
@@ -179,6 +206,9 @@ class FixtureDriver:
 
     def get_log(self, name):
         entries = self.driver.get_log(name)
+        if name != "performance":
+            # Browser console entries carry plain text, not performance JSON.
+            return entries
         # Relabel loopback events for the production observer. The browser only sends local requests.
         for entry in entries:
             envelope = json.loads(entry["message"])
@@ -237,15 +267,21 @@ class CheckInBrowserTest(unittest.TestCase):
         driver.get(f"{self.origin}/{scenario}/page")
         return driver
 
-    def check_in(self, driver, manual_timeout=0, confirmation_timeout=1.6):
+    def check_in(self, driver, manual_timeout=0, confirmation_timeout=1.6, cap_timeout=120):
         wait = WebDriverWait(driver, 1.5)
         return rainyun.check_in_daily_reward(driver, wait, self.logger,
-                                             manual_timeout=manual_timeout, confirmation_timeout=confirmation_timeout)
+                                             manual_timeout=manual_timeout, confirmation_timeout=confirmation_timeout,
+                                             cap_timeout=cap_timeout)
 
-    def test_ci_forces_headless_and_local_honors_headless_setting(self):
+    def test_headless_env_wins_over_ci_default_for_xvfb(self):
+        # CI 的 Cap 需要有头模式跑在 Xvfb 上：显式 HEADLESS=false 必须压过 CI 默认无头
+        with patch.dict(os.environ, {"HEADLESS": "false", "GITHUB_ACTIONS": "true"}):
+            self.assertFalse(rainyun.browser_is_headless())
+        with patch.dict(os.environ, {"HEADLESS": "true", "GITHUB_ACTIONS": "true"}):
+            self.assertTrue(rainyun.browser_is_headless())
         with patch.dict(os.environ, {"HEADLESS": "false", "GITHUB_ACTIONS": "false"}):
             self.assertFalse(rainyun.browser_is_headless())
-        with patch.dict(os.environ, {"HEADLESS": "false", "GITHUB_ACTIONS": "true"}):
+        with patch.dict(os.environ, {"HEADLESS": "", "GITHUB_ACTIONS": "true"}):
             self.assertTrue(rainyun.browser_is_headless())
         self.assertTrue(self.visible.execute_script("return navigator.webdriver"))
         self.assertNotIn("HeadlessChrome/", self.visible.execute_script("return navigator.userAgent"))
@@ -295,16 +331,40 @@ class CheckInBrowserTest(unittest.TestCase):
         self.assertFalse(result.exception.retryable)
         self.assertEqual(driver.execute_script("return clicks.task"), 0)
 
-    def test_delayed_human_verification_in_ci_stops_without_clicking(self):
+    def test_unattended_attempt_without_cap_widget_reports_manual_verification(self):
+        # 无人值守（manual_timeout=0）出现人工验证界面时，脚本先尝试自行完成；
+        # 页面上没有 cap-widget（如旧版滑块验证）时不得乱点，干净报告人工验证。
         for scenario in ("manual", "hidden-badge"):
             with self.subTest(scenario=scenario):
                 driver = self.open_page(scenario)
                 with self.assertRaisesRegex(rainyun.CheckInManualVerification, "签到需要人工验证") as result:
-                    self.check_in(driver)
+                    self.check_in(driver, cap_timeout=2)
                 self.assertFalse(result.exception.retryable)
                 self.assertEqual(driver.execute_script("return clicks"),
                                  {"task": 1, "reward": 1, "verify": 0, "unrelated": 0})
+                self.assertEqual(driver.execute_script("return window.capClicks || 0"), 0)
                 self.assertEqual(self.site.visits[f"/{scenario}/page"], 1)
+
+    def test_unattended_cap_attempt_claims_with_trusted_pointer_click(self):
+        driver = self.open_page("cap-solved")
+        result = self.check_in(driver, cap_timeout=6)
+        self.assertEqual(result, rainyun.DailyReward(600))
+        self.assertEqual(driver.execute_script("return window.capClicks"), 1)
+        # 点击必须来自真实输入管线（isTrusted），JS 合成点击会被 Cap 判定为脚本行为
+        self.assertIs(driver.execute_script("return window.capTrustedClick"), True)
+        self.assertEqual(self.site.posts["/cap-solved/user/reward/tasks"], 1)
+
+    def test_unattended_cap_rejection_reports_events_and_console_errors(self):
+        driver = self.open_page("cap-rejected")
+        with self.assertLogs(self.logger, "INFO") as logs:
+            with self.assertRaisesRegex(rainyun.CheckInManualVerification,
+                                        "无人值守完成 Cap 验证失败") as result:
+                self.check_in(driver, cap_timeout=2)
+        self.assertFalse(result.exception.retryable)
+        output = "\n".join(logs.output)
+        self.assertIn("cap_rejected", output)
+        self.assertIn("浏览器日志 [SEVERE]", output)
+        self.assertEqual(driver.execute_script("return window.capClicks"), 1)
 
     def complete_fixture_form(self):
         self.assertEqual(self.visible.execute_script("return clicks.verify"), 0)
