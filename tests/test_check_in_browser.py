@@ -24,7 +24,7 @@ PAGE = """<!doctype html><meta charset="utf-8">
   <h4 id="already" hidden>今日已签到</h4>
   <p class="daily-check-in__status" hidden>已领取 500 积分</p>
   <button id="reward" class="daily-check-in__reward">
-    <span class="daily-check-in__icon--point">500 积分</span>
+    <span class="daily-check-in__icon--point">500 积分 可提现或抵扣续费</span>
   </button>
 </div>
 <section id="verification" role="dialog" hidden>

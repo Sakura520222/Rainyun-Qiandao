@@ -790,7 +790,9 @@ def check_in_daily_reward(driver, wait, logger_adapter, *, manual_timeout=0,
                 if option.get_dom_attribute("aria-disabled") == "true":
                     continue
                 # 同一弹窗可能有多个积分档位，不能把「1,500 积分」当成「500 积分」。
-                if re.fullmatch(r"(?:领取\s*)?\+?\s*500\s*积分", option.text.strip()):
+                # 实站按钮文案带说明（2026-12-13 实测「500 积分 可提现或抵扣续费」），
+                # 只要求以「500 积分」开头且其后是空白或结尾，说明文字不参与匹配。
+                if re.match(r"(?:领取\s*)?\+?\s*500\s*积分(?:\s|$)", option.text.strip()):
                     return option
         except StaleElementReferenceException:
             pass
