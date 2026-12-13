@@ -516,9 +516,22 @@ def check_in_daily_reward(driver, wait, logger_adapter, *, manual_timeout=0, con
         return already_signed_in()
     task.click()
 
-    clickable_reward = EC.element_to_be_clickable(reward_locator)
+    def clickable_reward(current_driver):
+        try:
+            for option in current_driver.find_elements(*reward_locator):
+                if not option.is_displayed() or not option.is_enabled():
+                    continue
+                if option.get_dom_attribute("aria-disabled") == "true":
+                    continue
+                # 同一弹窗可能有多个积分档位，不能把「1,500 积分」当成「500 积分」。
+                if re.fullmatch(r"(?:领取\s*)?\+?\s*500\s*积分", option.text.strip()):
+                    return option
+        except StaleElementReferenceException:
+            pass
+        return False
+
     reward = wait.until(lambda current_driver: completed(current_driver) or clickable_reward(current_driver),
-                        "签到弹窗中的积分奖励不可领取")
+                        "签到弹窗中的 500 积分奖励不可领取")
     if isinstance(reward, str):
         return already_signed_in()
 

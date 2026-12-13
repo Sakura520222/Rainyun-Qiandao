@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 from urllib.parse import urlsplit, urlunsplit
 
+from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
@@ -41,7 +42,12 @@ const modal = document.querySelector('.daily-check-in-modal');
 const badge = document.querySelector('#badge');
 const form = document.querySelector('#verification-form');
 const points = document.querySelector('#balance');
-const post = (name, options) => fetch(`/${scenario}/${name}`, {method:'POST', ...options});
+const post = async (name, options) => {
+  const response = await fetch(`/${scenario}/${name}`, {method:'POST', ...options});
+  // Finish the fixture request before the next action so Chrome won't discard an unread response.
+  await response.arrayBuffer();
+  return response;
+};
 window.clicks = {task:0, reward:0, verify:0, unrelated:0};
 document.querySelector('#unrelated').onclick = () => { clicks.unrelated++; };
 if (scenario === 'already' || scenario === 'bound-required') task.disabled = true;
@@ -153,7 +159,7 @@ class FixtureSite(BaseHTTPRequestHandler):
         elif path.endswith("/redeem"):
             if path == "/aborted/redeem":
                 time.sleep(1.5)
-            self.respond(200, headers=(("X-Request-ID", SUCCESS_ID),))
+            self.respond(200, b"fixture-private-body", headers=(("X-Request-ID", SUCCESS_ID),))
         else:
             self.respond(200, b"fixture-private-body")
 
@@ -254,6 +260,32 @@ class CheckInBrowserTest(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 driver = self.open_page(scenario)
                 self.assertEqual(self.check_in(driver), rainyun.DailyReward(100, already_signed_in=True))
+                self.assertEqual(driver.execute_script("return clicks.reward"), 0)
+
+    def test_skips_larger_points_option_before_500(self):
+        driver = self.open_page("card-claim")
+        driver.execute_script("""
+            const reward = document.querySelector('#reward');
+            const larger = reward.cloneNode(true);
+            larger.id = 'larger';
+            larger.firstElementChild.textContent = '1,500 积分';
+            larger.onclick = () => { clicks.unrelated++; };
+            reward.before(larger);
+        """)
+        self.assertEqual(self.check_in(driver), rainyun.DailyReward(600))
+        self.assertEqual(driver.execute_script("return [clicks.reward, clicks.unrelated]"), [1, 0])
+
+    def test_never_picks_an_unexpected_lone_reward(self):
+        for label in ("1,500 积分", "1500 积分", "抽奖券"):
+            with self.subTest(label=label):
+                driver = self.open_page("unexpected-reward")
+                driver.execute_script("""
+                    const icon = document.querySelector('#reward span');
+                    icon.textContent = arguments[0];
+                    if (arguments[0] === '抽奖券') icon.className = 'daily-check-in__icon--ticket';
+                """, label)
+                with self.assertRaisesRegex(TimeoutException, "500 积分奖励不可领取"):
+                    rainyun.check_in_daily_reward(driver, WebDriverWait(driver, 0.5), self.logger)
                 self.assertEqual(driver.execute_script("return clicks.reward"), 0)
 
     def test_disabled_card_requires_binding_without_clicks(self):

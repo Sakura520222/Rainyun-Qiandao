@@ -82,6 +82,8 @@ pip install -r requirements.txt
 
 ## 使用方法
 
+脚本只选择带积分图标且标明「500 积分」的奖励。若弹窗里只有「1,500 积分」、抽奖券或其他无法确认的选项，脚本会停止领取，避免误选。
+
 ### 本地运行
 
 需要人工验证时，在运行脚本的终端设置 `HEADLESS=false`，例如 PowerShell 中执行 `$env:HEADLESS = "false"`，Bash 中执行 `export HEADLESS=false`。脚本选择积分奖励后，如出现「人机验证」，请在当前 Chrome 窗口点击「点击验证」并按网页提示操作。脚本最多等待 `MANUAL_VERIFICATION_TIMEOUT` 秒（默认 180 秒），以网页显示「已领取」或「已完成」确认本次结果。
