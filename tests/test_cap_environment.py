@@ -229,6 +229,20 @@ class AttemptCapVerificationTest(unittest.TestCase):
         self.assertIn("instr_timeout", messages)
         self.assertIn("cap pow failed", messages)
 
+    def test_failure_report_includes_environment_profile(self):
+        driver = MagicMock()
+        driver.find_elements.return_value = []
+        driver.execute_script.return_value = '{"webdriver":false,"hasFocus":false}'
+        logger = MagicMock()
+        with patch.object(rainyun, "_cap_human_move"), patch("rainyun.time.sleep"):
+            outcome = rainyun.attempt_cap_verification(
+                driver, lambda d: False, logger,
+                completion_timeout=0.3, trigger_timeout=0.2, poll_interval=0.02)
+        self.assertIsNone(outcome)
+        messages = " ".join(str(call) for call in logger.warning.call_args_list)
+        self.assertIn("环境特征", messages)
+        self.assertIn('"hasFocus":false', messages)
+
     def test_completion_timeout_reports_last_events_and_console(self):
         driver = self.driver_with_ready_widget()
         driver.get_log.return_value = [{"level": "SEVERE", "message": "cap: redeem 403"}]

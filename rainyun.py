@@ -549,6 +549,28 @@ def drain_cap_console_errors(driver, logger_adapter):
             logger_adapter.warning("浏览器日志 [%s]: %s", level, message[:300])
 
 
+def log_environment_profile(driver, logger_adapter):
+    # 采集与 Cap instr 遥测同源的环境字段（自动化判定可能基于其中任何一项），
+    # 失败时输出便于与真实浏览器比对：焦点/可见性是 Xvfb 环境最常见的差异点。
+    try:
+        profile = driver.execute_script("""
+            const i = navigator;
+            return JSON.stringify({
+                webdriver: i.webdriver, hasFocus: document.hasFocus(),
+                visibility: document.visibilityState,
+                languages: i.languages, cores: i.hardwareConcurrency,
+                memory: i.deviceMemory ?? null, plugins: i.plugins ? i.plugins.length : null,
+                screen: [screen.width, screen.height, devicePixelRatio],
+                viewport: [innerWidth, innerHeight],
+                tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+                chromeRuntime: !!(window.chrome && window.chrome.runtime)
+            });
+        """)
+        logger_adapter.warning("环境特征: %s", profile)
+    except Exception:
+        pass
+
+
 def report_cap_failure(driver, logger_adapter, headline):
     # CAP 明确失败的完整诊断：__capEvents 区分「PoW 算完被拒（有 solve）」
     # 与「没算完（为空）」，console 错误补充组件自身的报错。
@@ -556,6 +578,7 @@ def report_cap_failure(driver, logger_adapter, headline):
     events = read_cap_events(driver)
     logger_adapter.warning("Cap 事件: %s", events if events is not None else "读取失败")
     drain_cap_console_errors(driver, logger_adapter)
+    log_environment_profile(driver, logger_adapter)
 
 
 def _cap_human_move(driver, times=3):
